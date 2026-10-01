@@ -1,0 +1,22 @@
+{
+  "name": "pi-image-generation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone image generation extension for Pi and Pi-Web Reader.",
+  "keywords": ["pi-package", "local"],
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test extensions/__tests__/*.test.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

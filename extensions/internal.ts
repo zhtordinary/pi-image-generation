@@ -1,0 +1,600 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+export type GenerationBackend = "sync" | "async-task";
+
+export interface GenProviderConfig {
+	baseUrl: string;
+	apiKey?: string;
+	models?: (string | { id?: string; name?: string })[];
+}
+
+export interface GenConfigFile {
+	outputDir?: string;
+	defaultProvider?: string;
+	defaultModelId?: string;
+	defaultBackend?: GenerationBackend;
+	providers?: Record<string, GenProviderConfig>;
+}
+
+export interface EffectiveGenConfig {
+	genEnabled: "on" | "off";
+	genProvider?: string;
+	genModelId?: string;
+	genBackend?: GenerationBackend;
+	genSize?: string;
+	genResolution?: string;
+	genQuality?: "auto" | "low" | "medium" | "high";
+	outputDir: string;
+	providers: Record<string, GenProviderConfig>;
+}
+
+export type GenerationAction = "generate" | "edit";
+export type GenerationReferenceMode = "none" | "auto_current" | "all_current" | "selected_current";
+
+export interface GenerationCapabilities {
+	backends: readonly GenerationBackend[];
+	ratios?: readonly string[];
+	pixelSizes?: readonly string[];
+	resolutions?: readonly string[];
+	qualities?: readonly string[];
+}
+
+export interface GenerationAdjustment {
+	parameter: "size" | "resolution" | "quality";
+	requested: string;
+	resolved?: string;
+}
+
+export interface ResolvedGenerationParams {
+	size?: string;
+	resolution?: string;
+	quality?: string;
+	adjustments: GenerationAdjustment[];
+}
+
+// ── Capability Table ───────────────────────────────────────────────────────
+// Sources: docs.apimart.ai (2026-08-05), docs.laozhang.ai (2026-07-09)
+export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
+	"gpt-image-2": {
+		backends: ["async-task"],
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
+		resolutions: ["1k", "2k", "4k"],
+		qualities: [],
+	},
+	"gpt-image-2-official": {
+		backends: ["async-task"],
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
+		resolutions: ["1k", "2k", "4k"],
+		qualities: ["auto", "low", "medium", "high"],
+	},
+	"gpt-image-2-vip": {
+		backends: ["sync"],
+		pixelSizes: ["1024x1024", "2048x2048", "3840x2160"],
+		qualities: ["low", "medium", "high"],
+	},
+	"gemini-3.1-flash-image-preview": {
+		backends: ["async-task"],
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9", "1:4", "4:1", "1:8", "8:1"],
+		resolutions: ["0.5K", "1K", "2K", "4K"],
+		qualities: [],
+	},
+	"gemini-3.1-flash-lite-image": {
+		backends: ["async-task"],
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9"],
+		resolutions: ["1K"],
+		qualities: [],
+	},
+	"gemini-3-pro-image-preview": {
+		backends: ["async-task"],
+		ratios: ["auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
+		resolutions: ["1K", "2K", "4K"],
+		qualities: [],
+	},
+};
+
+export function generationCapabilities(backend: GenerationBackend, modelId: string): GenerationCapabilities | undefined {
+	const cap = GEN_CAPABILITIES[modelId];
+	return cap && cap.backends.includes(backend) ? cap : undefined;
+}
+
+function matchingCapabilityValue(value: string, supported: readonly string[] | undefined): string | undefined {
+	return supported?.find((candidate) => candidate === value || candidate.toLowerCase() === value.toLowerCase());
+}
+
+export function resolveGenParams(
+	modelId: string,
+	configSize: string | undefined,
+	configResolution: string | undefined,
+	configQuality: string | undefined,
+	optsSize?: string,
+	optsResolution?: string,
+	optsQuality?: string,
+	backend: GenerationBackend = "async-task",
+): ResolvedGenerationParams {
+	let size = configSize ?? optsSize;
+	let resolution = configResolution ?? optsResolution;
+	let quality = configQuality ?? optsQuality;
+	const adjustments: GenerationAdjustment[] = [];
+	const cap = generationCapabilities(backend, modelId);
+	if (!cap) return { size, resolution, quality, adjustments };
+
+	if (size) {
+		const supported = cap.ratios ?? cap.pixelSizes;
+		const matched = matchingCapabilityValue(size, supported);
+		if (matched) {
+			size = matched;
+		} else {
+			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];
+			adjustments.push(fallback
+				? { parameter: "size", requested: size, resolved: fallback }
+				: { parameter: "size", requested: size });
+			size = fallback;
+		}
+	}
+	if (resolution) {
+		const matched = matchingCapabilityValue(resolution, cap.resolutions);
+		if (matched) {
+			resolution = matched;
+		} else {
+			const fallback = cap.resolutions?.[0];
+			adjustments.push(fallback
+				? { parameter: "resolution", requested: resolution, resolved: fallback }
+				: { parameter: "resolution", requested: resolution });
+			resolution = fallback;
+		}
+	}
+	if (quality) {
+		const matched = matchingCapabilityValue(quality, cap.qualities);
+		if (matched) {
+			quality = matched;
+		} else {
+			adjustments.push({ parameter: "quality", requested: quality });
+			quality = undefined;
+		}
+	}
+	return { size, resolution, quality, adjustments };
+}
+
+// ── Paths & Config ─────────────────────────────────────────────────────────
+
+export const DEFAULT_OUTPUT_DIR = "~/Downloads/pi-generated/Pictures";
+export const MAX_GEN_CALLS_PER_TURN = 5;
+
+export function expandLeadingTilde(p: string): string {
+	if (p === "~") return homedir();
+	if (p.startsWith("~/") || p.startsWith("~\\")) return join(homedir(), p.slice(2));
+	return p;
+}
+
+export function getAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR
+		? expandLeadingTilde(process.env.PI_CODING_AGENT_DIR)
+		: join(homedir(), ".pi", "agent");
+}
+
+function readJsonSafe<T = Record<string, unknown>>(path: string): T {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as T;
+	} catch {
+		return {} as T;
+	}
+}
+
+/**
+ * Load effective image generation configuration from:
+ * 1. Global image-generation.json (~/.pi/agent/image-generation.json)
+ * 2. Fallback global multimodal-proxy.json (~/.pi/agent/multimodal-proxy.json)
+ * 3. Project-scoped override (<cwd>/.pi/image-generation.json or <cwd>/.pi/multimodal-proxy.json)
+ * 4. Session custom entry ("vision-proxy-config" or "image-generation-config")
+ */
+export function resolveEffectiveConfig(
+	entries: unknown[],
+	cwd: string,
+): EffectiveGenConfig {
+	const agentDir = getAgentDir();
+	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
+	const globalLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.json"));
+
+	// Project overrides
+	const projectGenFile = readJsonSafe<GenConfigFile>(join(cwd, ".pi", "image-generation.json"));
+	const projectLegacyFile = readJsonSafe<Record<string, unknown>>(join(cwd, ".pi", "multimodal-proxy.json"));
+
+	// Find last session entry
+	let sessionCfg: Record<string, unknown> = {};
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i] as { type?: string; customType?: string; data?: unknown } | null;
+		if (
+			e && e.type === "custom" &&
+			(e.customType === "vision-proxy-config" || e.customType === "image-generation-config" || e.customType === "image-gen-config") &&
+			e.data && typeof e.data === "object"
+		) {
+			sessionCfg = e.data as Record<string, unknown>;
+			break;
+		}
+	}
+
+	// Providers pool
+	const providers: Record<string, GenProviderConfig> = {
+		...(globalGenFile.providers ?? {}),
+		...(projectGenFile.providers ?? {}),
+	};
+
+	// Output dir resolution (project > global > default)
+	const rawOutputDir =
+		(typeof projectGenFile.outputDir === "string" && projectGenFile.outputDir.trim()) ||
+		(typeof projectLegacyFile.outputDir === "string" && projectLegacyFile.outputDir.trim()) ||
+		(typeof globalGenFile.outputDir === "string" && globalGenFile.outputDir.trim()) ||
+		DEFAULT_OUTPUT_DIR;
+	const outputDir = resolve(cwd, expandLeadingTilde(rawOutputDir));
+
+	// Model & Provider resolution
+	const genProvider = (sessionCfg.genProvider as string)
+		?? globalGenFile.defaultProvider
+		?? (globalLegacyFile.genProvider as string);
+
+	const genModelId = (sessionCfg.genModelId as string)
+		?? globalGenFile.defaultModelId
+		?? (globalLegacyFile.genModelId as string);
+
+	let genBackend = (sessionCfg.genBackend as GenerationBackend);
+	if (!genBackend && genModelId && GEN_CAPABILITIES[genModelId]?.backends?.length) {
+		genBackend = GEN_CAPABILITIES[genModelId].backends[0];
+	}
+	if (!genBackend) {
+		genBackend = globalGenFile.defaultBackend
+			?? (globalLegacyFile.genBackend as GenerationBackend);
+	}
+
+	if ((genBackend as string) === "apimart") genBackend = "async-task";
+	if ((genBackend as string) === "registry") genBackend = "sync";
+	if (!genBackend) {
+		genBackend = genProvider === "apimart" ? "async-task" : "sync";
+	}
+
+	// Switch state (default off)
+	let genEnabled: "on" | "off" = "off";
+	if (sessionCfg.genEnabled === "on" || sessionCfg.genEnabled === "off") {
+		genEnabled = sessionCfg.genEnabled;
+	} else if (globalLegacyFile.genEnabled === "on") {
+		genEnabled = "on";
+	}
+
+	// Size, resolution, quality
+	const unsets = Array.isArray(sessionCfg.genOptionsUnset) ? (sessionCfg.genOptionsUnset as string[]) : [];
+	const genSize = unsets.includes("size")
+		? undefined
+		: (sessionCfg.genSize as string) ?? (globalLegacyFile.genSize as string);
+	const genResolution = unsets.includes("resolution")
+		? undefined
+		: (sessionCfg.genResolution as string) ?? (globalLegacyFile.genResolution as string);
+	const genQuality = unsets.includes("quality")
+		? undefined
+		: (sessionCfg.genQuality as "auto" | "low" | "medium" | "high") ?? (globalLegacyFile.genQuality as any);
+
+	return {
+		genEnabled,
+		genProvider,
+		genModelId,
+		genBackend,
+		genSize,
+		genResolution,
+		genQuality,
+		outputDir,
+		providers,
+	};
+}
+
+// ── Image Encoding & Reference Helpers ─────────────────────────────────────
+
+export function dataUriToBytes(dataUri: string): { bytes: Uint8Array; mimeType: string } {
+	const m = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
+	if (!m) throw new Error("Invalid data URI");
+	return {
+		bytes: new Uint8Array(Buffer.from(m[2]!, "base64")),
+		mimeType: m[1]!.trim(),
+	};
+}
+
+export function sniffImageExt(bytes: Uint8Array, fallback = ".png"): string {
+	if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return ".png";
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return ".jpg";
+	if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) return ".webp";
+	if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return ".bmp";
+	return fallback;
+}
+
+export function extForMime(mime: string): string {
+	const lower = mime.toLowerCase();
+	if (lower.includes("jpeg") || lower.includes("jpg")) return ".jpg";
+	if (lower.includes("webp")) return ".webp";
+	if (lower.includes("gif")) return ".gif";
+	return ".png";
+}
+
+export function mimeForExt(ext: string): string {
+	const lower = ext.toLowerCase();
+	if (lower === ".jpg" || lower === ".jpeg") return "image/jpeg";
+	if (lower === ".webp") return "image/webp";
+	if (lower === ".gif") return "image/gif";
+	return "image/png";
+}
+
+export async function localImageToDataUri(filePath: string, cwd: string): Promise<string> {
+	const fullPath = resolve(cwd, expandLeadingTilde(filePath));
+	const bytes = await readFile(fullPath);
+	const ext = extname(fullPath);
+	const mime = mimeForExt(ext);
+	return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+}
+
+export async function saveImageBytes(dir: string, prefix: string, bytes: Uint8Array, ext: string): Promise<string> {
+	await mkdir(dir, { recursive: true });
+	const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+	const filename = `${cleanPrefix}-${Date.now()}${ext}`;
+	const fullPath = join(dir, filename);
+	await writeFile(fullPath, bytes);
+	return fullPath;
+}
+
+export async function downloadToFile(url: string, dir: string, prefix: string, signal?: AbortSignal): Promise<string> {
+	let res: Response | undefined;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		try {
+			res = await fetch(url, { signal });
+			if (res.ok) break;
+		} catch (e) {
+			if (signal?.aborted) throw e;
+			if (attempt === 3) throw e;
+			await new Promise((r) => setTimeout(r, 500 * attempt));
+		}
+	}
+	if (!res || !res.ok) {
+		throw new Error(`Failed to download image from ${url} (${res?.status ?? "no response"})`);
+	}
+	const arrayBuf = await res.arrayBuffer();
+	const bytes = new Uint8Array(arrayBuf);
+	const ct = res.headers.get("content-type") ?? "image/png";
+	const ext = ct.includes("jpeg") ? ".jpg" : ct.includes("webp") ? ".webp" : ".png";
+	return saveImageBytes(dir, prefix, bytes, sniffImageExt(bytes, ext));
+}
+
+export async function readGeneratedImageContent(filePath: string): Promise<{ type: "image"; data: string; mimeType: string }> {
+	const bytes = await readFile(filePath);
+	const ext = extname(filePath);
+	return {
+		type: "image",
+		data: Buffer.from(bytes).toString("base64"),
+		mimeType: mimeForExt(ext),
+	};
+}
+
+export function resolveGenerationReferences(
+	action: GenerationAction | undefined,
+	mode: GenerationReferenceMode | undefined,
+	indices: number[] | undefined,
+	currentTurnImages: Array<{ data: string; mimeType: string }>,
+	recentTurnImages: Array<{ data: string; mimeType: string }>,
+): { images: Array<{ image: { data: string; mimeType: string } }>; source: "none" | "current_turn" | "recent_turn" } {
+	if (mode === "none") return { images: [], source: "none" };
+
+	if (mode === "selected_current") {
+		const idxs = indices ?? [];
+		const selected = idxs.map((i) => currentTurnImages[i]).filter(Boolean).map((img) => ({ image: img }));
+		return { images: selected, source: "current_turn" };
+	}
+
+	if (mode === "all_current" || action === "edit" || (mode === "auto_current" && currentTurnImages.length > 0)) {
+		if (currentTurnImages.length > 0) {
+			return { images: currentTurnImages.map((img) => ({ image: img })), source: "current_turn" };
+		}
+	}
+
+	if (mode === "auto_current" && recentTurnImages.length > 0) {
+		return { images: recentTurnImages.map((img) => ({ image: img })), source: "recent_turn" };
+	}
+
+	return { images: [], source: "none" };
+}
+
+// ── Backend Execution ──────────────────────────────────────────────────────
+
+export async function generateWithAsyncTask(
+	config: EffectiveGenConfig,
+	opts: { prompt: string; size?: string; resolution?: string; quality?: string; n?: number; imageUrls?: string[]; filename?: string },
+	signal?: AbortSignal,
+): Promise<string[]> {
+	const prov = config.providers[config.genProvider!];
+	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
+	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
+
+	const { size, resolution, quality } = resolveGenParams(
+		config.genModelId!,
+		config.genSize,
+		config.genResolution,
+		config.genQuality,
+		opts.size,
+		opts.resolution,
+		opts.quality,
+		"async-task",
+	);
+
+	const payload: Record<string, unknown> = {
+		model: config.genModelId,
+		prompt: opts.prompt,
+	};
+	if (size) payload.size = size;
+	if (resolution) payload.resolution = resolution;
+	if (quality) payload.quality = quality;
+	if (opts.n && opts.n > 1) payload.n = opts.n;
+	if (opts.imageUrls?.length) payload.image_urls = opts.imageUrls;
+
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+	};
+	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+	const submitRes = await fetch(`${baseUrl}images/generations`, {
+		method: "POST",
+		headers,
+		body: JSON.stringify(payload),
+		signal,
+	});
+
+	const submitText = await submitRes.text();
+	let submitJson: any = {};
+	try { submitJson = submitText ? JSON.parse(submitText) : {}; } catch {}
+	if (!submitRes.ok) {
+		throw new Error(`APIMart submit failed (${submitRes.status}): ${submitText.slice(0, 300)}`);
+	}
+
+	const taskData = submitJson.data && !Array.isArray(submitJson.data) ? submitJson.data : undefined;
+	const taskId = submitJson.task_id
+		?? submitJson.id
+		?? taskData?.task_id
+		?? taskData?.id
+		?? (Array.isArray(submitJson.data) ? submitJson.data[0]?.task_id ?? submitJson.data[0]?.id : undefined);
+	if (!taskId) {
+		throw new Error(`APIMart submit: no task_id in response: ${submitText.slice(0, 300)}`);
+	}
+
+	const deadline = Date.now() + 180000; // 3m
+	let task: any = {};
+	while (Date.now() < deadline) {
+		if (signal?.aborted) throw new Error(`APIMart task ${taskId} aborted`);
+		const taskUrl = new URL(`tasks/${encodeURIComponent(taskId)}`, baseUrl);
+		taskUrl.searchParams.set("language", "en");
+
+		const pollRes = await fetch(taskUrl, {
+			headers: { authorization: headers.authorization ?? "" },
+			signal,
+		});
+		const pollText = await pollRes.text();
+		try { task = pollText ? JSON.parse(pollText) : {}; } catch { task = {}; }
+		if (!pollRes.ok) {
+			throw new Error(`APIMart task query failed (${pollRes.status}): ${pollText.slice(0, 300)}`);
+		}
+
+		const currentData = task.data && typeof task.data === "object" ? task.data : task;
+		const status = String(currentData.status ?? task.status ?? "");
+		const resultImages = currentData.result?.images ?? task.result?.images ?? [];
+		if (status === "completed" || status === "success" || resultImages.length > 0) break;
+		if (["failed", "error", "canceled", "cancelled"].includes(status)) {
+			throw new Error(`APIMart task ${taskId} ${status}: ${JSON.stringify(task).slice(0, 300)}`);
+		}
+		await new Promise((r) => setTimeout(r, 2000));
+	}
+
+	const resultImages = task.data?.result?.images ?? task.result?.images ?? [];
+	const urls: string[] = [];
+	for (const entry of resultImages) {
+		const u = entry?.url;
+		if (Array.isArray(u)) {
+			for (const x of u) if (typeof x === "string") urls.push(x);
+		} else if (typeof u === "string") {
+			urls.push(u);
+		}
+	}
+	if (urls.length === 0) {
+		throw new Error(`APIMart task ${taskId} completed but no image URLs found`);
+	}
+
+	const prefix = opts.filename ?? `apimart-${config.genModelId}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+	const out: string[] = [];
+	for (const u of urls.slice(0, opts.n ?? 1)) {
+		out.push(await downloadToFile(u, config.outputDir, prefix, signal));
+	}
+	return out;
+}
+
+export async function generateWithSync(
+	config: EffectiveGenConfig,
+	opts: { prompt: string; size?: string; quality?: string; n?: number; imageUrls?: string[]; filename?: string },
+	signal?: AbortSignal,
+): Promise<string[]> {
+	const prov = config.providers[config.genProvider!];
+	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
+	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
+
+	const { size, quality } = resolveGenParams(
+		config.genModelId!,
+		config.genSize,
+		undefined,
+		config.genQuality,
+		opts.size,
+		undefined,
+		opts.quality,
+		"sync",
+	);
+
+	const headers: Record<string, string> = {};
+	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+	// Edit mode (multipart) if imageUrls present
+	if (opts.imageUrls?.length) {
+		const form = new FormData();
+		form.append("model", config.genModelId!);
+		form.append("prompt", opts.prompt);
+		form.append("n", String(opts.n ?? 1));
+		if (size) form.append("size", size);
+		if (quality) form.append("quality", quality);
+		for (const [i, ref] of opts.imageUrls.entries()) {
+			const { bytes, mimeType } = dataUriToBytes(ref);
+			form.append("image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
+		}
+		const res = await fetch(new URL("images/edits", baseUrl), {
+			method: "POST",
+			headers,
+			body: form,
+			signal,
+		});
+		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit");
+	}
+
+	const payload: Record<string, unknown> = {
+		model: config.genModelId,
+		prompt: opts.prompt,
+		n: opts.n ?? 1,
+		size: size ?? "1024x1024",
+		response_format: "b64_json",
+	};
+	if (quality) payload.quality = quality;
+	headers["content-type"] = "application/json";
+
+	const res = await fetch(new URL("images/generations", baseUrl), {
+		method: "POST",
+		headers,
+		body: JSON.stringify(payload),
+		signal,
+	});
+	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen");
+}
+
+async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string): Promise<string[]> {
+	const text = await res.text();
+	let json: any = {};
+	try { json = JSON.parse(text); } catch {}
+	if (!res.ok) {
+		throw new Error(`Generation failed (${res.status}): ${text.slice(0, 300)}`);
+	}
+	const data = Array.isArray(json.data) ? json.data : [];
+	if (data.length === 0) throw new Error("No image data returned from provider");
+
+	const out: string[] = [];
+	for (const item of data.slice(0, count)) {
+		if (item.b64_json) {
+			const bytes = new Uint8Array(Buffer.from(item.b64_json, "base64"));
+			const ext = sniffImageExt(bytes, ".png");
+			out.push(await saveImageBytes(dir, prefix, bytes, ext));
+		} else if (item.url) {
+			out.push(await downloadToFile(item.url, dir, prefix));
+		}
+	}
+	return out;
+}
