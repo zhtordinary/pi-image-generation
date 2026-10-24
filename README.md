@@ -16,3 +16,19 @@ Standalone image generation extension for Pi and Pi-Web Reader.
   - Supports project-scoped output directory overrides (`<cwd>/.pi/image-generation.json` / `<cwd>/.pi/multimodal-proxy.json`).
   - Reads providers from `~/.pi/agent/image-generation.json`.
 - **Pure & Lightweight**: Zero multimodal proxy overhead, zero prompt text pollution, zero image resize hints.
+
+## GPT Image 2.5
+
+- `gpt-image-2.5-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare`：快速日常生成。两者使用 `sync` 后端，支持生成与多图编辑。
+- `quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`。`size`：`auto` 或像素尺寸；两边为 16 的倍数、最长边 ≤3840、长短边比 ≤3、总像素 655360–8294400。超过 2560×1440 总像素的输出为实验性。
+- 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅显式 JPEG/WebP）。透明背景不能使用 JPEG；这些输出参数只向 2.5 sync 请求开放。工具保持每次 1–4 张，不新增流式返回。
+- 不向 2.5 发送 `response_format` 或 `input_fidelity`。返回 base64 图片按实际内容保存；旧兼容网关保留原有请求格式。
+- 官方 token 单价与参数来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。不维护独立运行计费表；插件尚未把 Images API 细分 usage 纳入 Reader 会话计费。
+
+离线验证（不调用付费 API，测试使用独立临时 agent 配置）：
+
+```bash
+node --test extensions/__tests__/image-gen.test.ts
+```
+
+源码变更后须按共享 Package 流程快照；既有进程在明确授权的重载前仍使用原加载版本。

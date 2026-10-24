@@ -28,7 +28,7 @@ export interface EffectiveGenConfig {
 	genBackend?: GenerationBackend;
 	genSize?: string;
 	genResolution?: string;
-	genQuality?: "auto" | "low" | "medium" | "high";
+	genQuality?: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
 	outputDir: string;
 	providers: Record<string, GenProviderConfig>;
 }
@@ -58,8 +58,20 @@ export interface ResolvedGenerationParams {
 }
 
 // ── Capability Table ───────────────────────────────────────────────────────
-// Sources: docs.apimart.ai (2026-08-05), docs.laozhang.ai (2026-07-09)
+// Sources: OpenAI image-generation guide (2026-10-25), APIMart (2026-08-05), laozhang (2026-07-09)
+const GPT_IMAGE_25: GenerationCapabilities = {
+	backends: ["sync"],
+	pixelSizes: ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"],
+	qualities: ["auto", "low", "medium", "high", "xhigh", "max"],
+};
+
+function isGptImage25(modelId: string): boolean {
+	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare";
+}
+
 export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
+	"gpt-image-2.5-sunburst": GPT_IMAGE_25,
+	"gpt-image-2.5-flare": GPT_IMAGE_25,
 	"gpt-image-2": {
 		backends: ["async-task"],
 		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
@@ -128,6 +140,16 @@ export function resolveGenParams(
 		const matched = matchingCapabilityValue(size, supported);
 		if (matched) {
 			size = matched;
+		} else if (isGptImage25(modelId)) {
+			const dimensions = /^(\d+)x(\d+)$/.exec(size);
+			const width = Number(dimensions?.[1]);
+			const height = Number(dimensions?.[2]);
+			if (!dimensions || width % 16 !== 0 || height % 16 !== 0
+				|| Math.max(width, height) > 3840 || Math.min(width, height) <= 0
+				|| Math.max(width, height) / Math.min(width, height) > 3
+				|| width * height < 655360 || width * height > 8294400) {
+				throw new Error("GPT Image 2.5 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
+			}
 		} else {
 			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];
 			adjustments.push(fallback
@@ -274,7 +296,7 @@ export function resolveEffectiveConfig(
 		: (sessionCfg.genResolution as string) ?? (globalLegacyFile.genResolution as string);
 	const genQuality = unsets.includes("quality")
 		? undefined
-		: (sessionCfg.genQuality as "auto" | "low" | "medium" | "high") ?? (globalLegacyFile.genQuality as any);
+		: (sessionCfg.genQuality as EffectiveGenConfig["genQuality"]) ?? (globalLegacyFile.genQuality as any);
 
 	return {
 		genEnabled,
@@ -512,9 +534,21 @@ export async function generateWithAsyncTask(
 	return out;
 }
 
+export interface SyncGenerationOptions {
+	prompt: string;
+	size?: string;
+	quality?: string;
+	n?: number;
+	imageUrls?: string[];
+	filename?: string;
+	background?: "auto" | "opaque" | "transparent";
+	output_format?: "png" | "jpeg" | "webp";
+	output_compression?: number;
+}
+
 export async function generateWithSync(
 	config: EffectiveGenConfig,
-	opts: { prompt: string; size?: string; quality?: string; n?: number; imageUrls?: string[]; filename?: string },
+	opts: SyncGenerationOptions,
 	signal?: AbortSignal,
 ): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
@@ -533,6 +567,23 @@ export async function generateWithSync(
 		"sync",
 	);
 
+	const outputOptions: Record<string, string | number> = {};
+	if (opts.background !== undefined) outputOptions.background = opts.background;
+	if (opts.output_format !== undefined) outputOptions.output_format = opts.output_format;
+	if (opts.output_compression !== undefined) outputOptions.output_compression = opts.output_compression;
+	if (Object.keys(outputOptions).length > 0 && !isGptImage25(config.genModelId!)) {
+		throw new Error("Output options are supported only for GPT Image 2.5 on the sync backend.");
+	}
+	if (opts.background === "transparent" && opts.output_format === "jpeg") {
+		throw new Error("Transparent backgrounds require png or webp output.");
+	}
+	if (opts.output_compression !== undefined && (
+		!Number.isInteger(opts.output_compression) || opts.output_compression < 0 || opts.output_compression > 100
+		|| !["jpeg", "webp"].includes(opts.output_format ?? "png")
+	)) {
+		throw new Error("output_compression requires jpeg or webp output and an integer from 0 to 100.");
+	}
+
 	const headers: Record<string, string> = {};
 	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
@@ -544,9 +595,10 @@ export async function generateWithSync(
 		form.append("n", String(opts.n ?? 1));
 		if (size) form.append("size", size);
 		if (quality) form.append("quality", quality);
+		for (const [key, value] of Object.entries(outputOptions)) form.append(key, String(value));
 		for (const [i, ref] of opts.imageUrls.entries()) {
 			const { bytes, mimeType } = dataUriToBytes(ref);
-			form.append("image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
+			form.append(isGptImage25(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
 		}
 		const res = await fetch(new URL("images/edits", baseUrl), {
 			method: "POST",
@@ -561,8 +613,9 @@ export async function generateWithSync(
 		model: config.genModelId,
 		prompt: opts.prompt,
 		n: opts.n ?? 1,
-		size: size ?? "1024x1024",
-		response_format: "b64_json",
+		size: size ?? (isGptImage25(config.genModelId!) ? "auto" : "1024x1024"),
+		...(isGptImage25(config.genModelId!) ? {} : { response_format: "b64_json" }),
+		...outputOptions,
 	};
 	if (quality) payload.quality = quality;
 	headers["content-type"] = "application/json";

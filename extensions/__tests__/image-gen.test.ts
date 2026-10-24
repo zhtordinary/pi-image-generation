@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	extForMime,
+	generateWithSync,
 	mimeForExt,
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
@@ -9,7 +13,39 @@ import {
 	sniffImageExt,
 } from "../internal.ts";
 
+// Config tests never read the real agent directory or credentials.
+const agentDir = await mkdtemp(join(tmpdir(), "pi-image-gen-test-"));
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(async () => {
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	await rm(agentDir, { recursive: true, force: true });
+});
+
 describe("resolveGenParams", () => {
+	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+		it(`${model}: accepts custom dimensions and new quality tiers`, () => {
+			for (const quality of ["auto", "low", "medium", "high", "xhigh", "max"]) {
+				const result = resolveGenParams(model, "1536x864", "4k", quality, undefined, undefined, undefined, "sync");
+				assert.equal(result.size, "1536x864");
+				assert.equal(result.quality, quality);
+				assert.equal(result.resolution, undefined);
+			}
+			for (const size of ["1024x640", "3840x2160", "2160x3840", "auto"]) {
+				assert.equal(resolveGenParams(model, size, undefined, "max", undefined, undefined, undefined, "sync").size, size);
+			}
+		});
+		it(`${model}: rejects invalid custom dimensions rather than silently downgrading`, () => {
+			for (const size of ["16:9", "1025x1024", "512x512", "3840x3840", "4096x1024", "3072x512", "0x1024", "banana"]) {
+				assert.throws(() => resolveGenParams(model, size, undefined, undefined, undefined, undefined, undefined, "sync"), /GPT Image 2.5 size/);
+			}
+		});
+	}
+
+	it("does not forward new quality tiers to older known models", () => {
+		assert.equal(resolveGenParams("gpt-image-2-vip", undefined, undefined, "max", undefined, undefined, undefined, "sync").quality, undefined);
+	});
 	it("resolves APIMart gpt-image-2 valid params", () => {
 		const res = resolveGenParams("gpt-image-2", "16:9", "2k", undefined, undefined, undefined, undefined, "async-task");
 		assert.equal(res.size, "16:9");
@@ -75,6 +111,14 @@ describe("resolveEffectiveConfig", () => {
 		assert.equal(config.genBackend, "sync");
 	});
 
+	it("derives sync backend for GPT Image 2.5 and preserves max quality", () => {
+		const config = resolveEffectiveConfig([{ type: "custom", customType: "vision-proxy-config", data: {
+			genProvider: "openai", genModelId: "gpt-image-2.5-flare", genQuality: "max",
+		} }], agentDir);
+		assert.equal(config.genBackend, "sync");
+		assert.equal(config.genQuality, "max");
+	});
+
 	it("defaults genEnabled to off when missing", () => {
 		const config = resolveEffectiveConfig([], "/tmp");
 		assert.equal(config.genEnabled, "off");
@@ -102,6 +146,64 @@ describe("resolveGenerationReferences", () => {
 		assert.equal(res.images.length, 1);
 		assert.equal(res.images[0].image.data, "def");
 		assert.equal(res.source, "current_turn");
+	});
+});
+
+describe("GPT Image 2.5 sync requests", () => {
+	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+		for (const edit of [false, true]) {
+			it(`${model}: ${edit ? "multipart edit" : "JSON generation"} sends supported fields and saves base64 output`, async (t) => {
+				const outputDir = await mkdtemp(join(tmpdir(), "pi-image-gen-output-"));
+				t.after(() => rm(outputDir, { recursive: true, force: true }));
+				t.mock.method(globalThis, "fetch", async (url, init) => {
+					assert.equal(String(url), `https://api.openai.com/v1/images/${edit ? "edits" : "generations"}`);
+					if (edit) {
+						const form = init!.body as FormData;
+						assert.equal(form.get("model"), model);
+						assert.equal(form.get("quality"), "max");
+						assert.equal(form.get("size"), "1536x864");
+						assert.equal(form.get("background"), "transparent");
+						assert.equal(form.get("output_format"), "webp");
+						assert.equal(form.get("output_compression"), "0");
+						assert.equal(form.getAll("image[]").length, 2);
+						assert.equal(form.has("response_format"), false);
+					} else {
+						const body = JSON.parse(init!.body as string);
+						assert.equal(body.model, model);
+						assert.equal(body.quality, "max");
+						assert.equal(body.size, "1536x864");
+						assert.equal(body.background, "transparent");
+						assert.equal(body.output_format, "webp");
+						assert.equal(body.output_compression, 0);
+						assert.equal(body.response_format, undefined);
+					}
+					return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+				});
+				const files = await generateWithSync({
+					genEnabled: "on", genProvider: "openai", genModelId: model, outputDir,
+					providers: { openai: { baseUrl: "https://api.openai.com/v1" } },
+				}, {
+					prompt: "test", quality: "max", size: "1536x864", background: "transparent",
+					output_format: "webp", output_compression: 0,
+					...(edit ? { imageUrls: [1, 2].map(() => `data:image/png;base64,${png.toString("base64")}`) } : {}),
+				});
+				assert.equal(files.length, 1);
+				assert.deepEqual(await readFile(files[0]), png);
+			});
+		}
+	}
+	it("rejects incompatible output options before calling the provider", async (t) => {
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+		const config = { genEnabled: "on" as const, genProvider: "openai", genModelId: "gpt-image-2.5-flare",
+			outputDir: agentDir, providers: { openai: { baseUrl: "https://api.openai.com/v1" } } };
+		await assert.rejects(generateWithSync(config, { prompt: "test", background: "transparent", output_format: "jpeg" }), /Transparent/);
+		await assert.rejects(generateWithSync(config, { prompt: "test", output_compression: 50 }), /output_compression/);
+		for (const output_compression of [-1, 101, 1.5]) {
+			await assert.rejects(generateWithSync(config, { prompt: "test", output_format: "webp", output_compression }), /output_compression/);
+		}
+		await assert.rejects(generateWithSync({ ...config, genModelId: "gpt-image-2-vip" }, { prompt: "test", background: "opaque" }), /only for GPT Image 2.5/);
+		assert.equal(fetch.mock.callCount(), 0);
 	});
 });
 

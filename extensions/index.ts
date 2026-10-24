@@ -117,7 +117,18 @@ export default function activate(pi: any) {
 				Type.Literal("low"),
 				Type.Literal("medium"),
 				Type.Literal("high"),
-			], { description: "Optional quality preference; the runtime omits or normalizes it against the active backend/model." })),
+				Type.Literal("xhigh"),
+				Type.Literal("max"),
+			], { description: "Optional quality preference; xhigh/max require GPT Image 2.5. The runtime normalizes it against the active backend/model." })),
+			background: Type.Optional(Type.Union([
+				Type.Literal("auto"), Type.Literal("opaque"), Type.Literal("transparent"),
+			], { description: "GPT Image 2.5 sync only. Transparent backgrounds require png or webp output." })),
+			output_format: Type.Optional(Type.Union([
+				Type.Literal("png"), Type.Literal("jpeg"), Type.Literal("webp"),
+			], { description: "GPT Image 2.5 sync output format; defaults to png." })),
+			output_compression: Type.Optional(Type.Integer({ minimum: 0, maximum: 100,
+				description: "GPT Image 2.5 sync only. Requires explicit jpeg or webp output_format (0–100).",
+			})),
 			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1 })),
 			image_urls: Type.Optional(Type.Array(Type.String({
 				description:
@@ -195,6 +206,9 @@ export default function activate(pi: any) {
 
 				let files: string[];
 				if (config.genBackend === "async-task") {
+					if (params.background !== undefined || params.output_format !== undefined || params.output_compression !== undefined) {
+						throw new Error("Output options are supported only for GPT Image 2.5 on the sync backend.");
+					}
 					files = await generateWithAsyncTask(
 						config,
 						{
@@ -215,6 +229,9 @@ export default function activate(pi: any) {
 							prompt: params.prompt,
 							size: params.size,
 							quality: params.quality,
+							background: params.background,
+							output_format: params.output_format,
+							output_compression: params.output_compression,
 							n: params.n,
 							imageUrls,
 							filename: params.filename,
