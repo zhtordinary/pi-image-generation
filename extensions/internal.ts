@@ -3,6 +3,30 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+
+const dependencyRequire = createRequire(join(getAgentDir(), "npm", "package.json"));
+const proxyAgents = new Map<string, unknown>();
+
+async function fetchGeneration(input: string | URL, init: RequestInit, phase: string, proxyUrl?: string): Promise<Response> {
+	const request: RequestInit & { dispatcher?: unknown } = { ...init };
+	if (proxyUrl) {
+		if (!proxyAgents.has(proxyUrl)) {
+			const { ProxyAgent } = dependencyRequire("undici");
+			proxyAgents.set(proxyUrl, new ProxyAgent(proxyUrl));
+		}
+		request.dispatcher = proxyAgents.get(proxyUrl);
+	}
+	try {
+		return await fetch(input, request);
+	} catch (error) {
+		if (init.signal?.aborted) throw error;
+		const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
+		const detail = typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : "network error";
+		const advice = proxyUrl ? "Check the image-generation proxy." : "Check connectivity or set proxyUrl in image-generation.local.json.";
+		throw new Error(`Image ${phase} request failed (${detail}). ${advice}`, { cause: error });
+	}
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -30,6 +54,7 @@ export interface EffectiveGenConfig {
 	genSize?: string;
 	genResolution?: string;
 	genQuality?: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
+	proxyUrl?: string;
 	outputDir: string;
 	providers: Record<string, GenProviderConfig>;
 }
@@ -229,6 +254,22 @@ export function resolveEffectiveConfig(
 	cwd: string,
 ): EffectiveGenConfig {
 	const agentDir = getAgentDir();
+	const localPath = join(agentDir, "image-generation.local.json");
+	let proxyUrl: string | undefined;
+	if (existsSync(localPath)) {
+		let local: unknown;
+		try { local = JSON.parse(readFileSync(localPath, "utf8")); }
+		catch { throw new Error("Cannot read valid image-generation.local.json."); }
+		const value = (local as { proxyUrl?: unknown } | null)?.proxyUrl;
+		if (value !== undefined) {
+			try {
+				if (typeof value !== "string") throw new Error();
+				const url = new URL(value);
+				if (!["http:", "https:"].includes(url.protocol) || url.pathname !== "/" || url.search || url.hash) throw new Error();
+				proxyUrl = value;
+			} catch { throw new Error("proxyUrl in image-generation.local.json must be an HTTP(S) proxy URL without a path, query or fragment."); }
+		}
+	}
 	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
 	const globalLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.json"));
 	const sharedLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.shared.json"));
@@ -321,6 +362,7 @@ export function resolveEffectiveConfig(
 		genSize,
 		genResolution,
 		genQuality,
+		proxyUrl,
 		outputDir,
 		providers,
 	};
@@ -386,11 +428,11 @@ export async function saveImageBytes(dir: string, prefix: string, bytes: Uint8Ar
 	return fullPath;
 }
 
-export async function downloadToFile(url: string, dir: string, prefix: string, signal?: AbortSignal): Promise<string> {
+export async function downloadToFile(url: string, dir: string, prefix: string, signal?: AbortSignal, proxyUrl?: string): Promise<string> {
 	let res: Response | undefined;
 	for (let attempt = 1; attempt <= 3; attempt++) {
 		try {
-			res = await fetch(url, { signal });
+			res = await fetchGeneration(url, { signal }, "download", proxyUrl);
 			if (res.ok) break;
 		} catch (e) {
 			if (signal?.aborted) throw e;
@@ -588,9 +630,9 @@ export async function generateWithAsyncTask(
 			}
 			const form = new FormData();
 			form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
-			const upload = await fetch(new URL("uploads/images", baseUrl), {
+			const upload = await fetchGeneration(new URL("uploads/images", baseUrl), {
 				method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
-			});
+			}, "reference upload", config.proxyUrl);
 			const text = await upload.text();
 			let json: any = {};
 			try { json = text ? JSON.parse(text) : {}; } catch {}
@@ -602,12 +644,12 @@ export async function generateWithAsyncTask(
 		payload.image_urls = references;
 	}
 
-	const submitRes = await fetch(`${baseUrl}images/generations`, {
+	const submitRes = await fetchGeneration(`${baseUrl}images/generations`, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(payload),
 		signal,
-	});
+	}, "task submission", config.proxyUrl);
 
 	const submitText = await submitRes.text();
 	let submitJson: any = {};
@@ -633,10 +675,10 @@ export async function generateWithAsyncTask(
 		const taskUrl = new URL(`tasks/${encodeURIComponent(taskId)}`, baseUrl);
 		taskUrl.searchParams.set("language", "en");
 
-		const pollRes = await fetch(taskUrl, {
+		const pollRes = await fetchGeneration(taskUrl, {
 			headers: { authorization: headers.authorization ?? "" },
 			signal,
-		});
+		}, "task polling", config.proxyUrl);
 		const pollText = await pollRes.text();
 		try { task = pollText ? JSON.parse(pollText) : {}; } catch { task = {}; }
 		if (!pollRes.ok) {
@@ -671,7 +713,7 @@ export async function generateWithAsyncTask(
 	const prefix = opts.filename ?? `apimart-${config.genModelId}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 	const out: string[] = [];
 	for (const u of urls.slice(0, opts.n ?? 1)) {
-		out.push(await downloadToFile(u, config.outputDir, prefix, signal));
+		out.push(await downloadToFile(u, config.outputDir, prefix, signal, config.proxyUrl));
 	}
 	return out;
 }
@@ -728,13 +770,13 @@ export async function generateWithSync(
 			const { bytes, mimeType } = dataUriToBytes(ref);
 			form.append(isGptImage25(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
 		}
-		const res = await fetch(new URL("images/edits", baseUrl), {
+		const res = await fetchGeneration(new URL("images/edits", baseUrl), {
 			method: "POST",
 			headers,
 			body: form,
 			signal,
-		});
-		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit", opts.onUsage);
+		}, "edit", config.proxyUrl);
+		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit", opts.onUsage, signal, config.proxyUrl);
 	}
 
 	const payload: Record<string, unknown> = {
@@ -748,17 +790,17 @@ export async function generateWithSync(
 	if (quality) payload.quality = quality;
 	headers["content-type"] = "application/json";
 
-	const res = await fetch(new URL("images/generations", baseUrl), {
+	const res = await fetchGeneration(new URL("images/generations", baseUrl), {
 		method: "POST",
 		headers,
 		body: JSON.stringify(payload),
 		signal,
-	});
-	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen", opts.onUsage);
+	}, "generation", config.proxyUrl);
+	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen", opts.onUsage, signal, config.proxyUrl);
 }
 
 async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string,
-	onUsage?: (usage: ImageGenerationUsage) => void): Promise<string[]> {
+	onUsage?: (usage: ImageGenerationUsage) => void, signal?: AbortSignal, proxyUrl?: string): Promise<string[]> {
 	const text = await res.text();
 	let json: any = {};
 	try { json = JSON.parse(text); } catch {}
@@ -777,7 +819,7 @@ async function parseOpenAiGenResponse(res: Response, count: number, dir: string,
 			const ext = sniffImageExt(bytes, ".png");
 			out.push(await saveImageBytes(dir, prefix, bytes, ext));
 		} else if (item.url) {
-			out.push(await downloadToFile(item.url, dir, prefix));
+			out.push(await downloadToFile(item.url, dir, prefix, signal, proxyUrl));
 		}
 	}
 	return out;

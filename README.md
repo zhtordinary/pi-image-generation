@@ -19,6 +19,16 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - **Generation References**: Attachments and explicit `@local-image` paths are available to `auto_current`, `all_current`, and `selected_current`; attachments come first, followed by paths in user-text order. Quote paths containing spaces as `@"Pictures/travel photo.png"`. Skill-body examples and bare paths are not auto-captured; explicit `image_urls` remains available. Selected local files are read only when `generate_image` runs and must be PNG/JPEG/WebP/GIF/BMP files up to 50 MB. Missing or invalid requested references fail instead of silently becoming text-to-image.
 - **Image-only Scope**: No vision proxy, automatic image analysis, compression, video/audio handling, or prompt/image rewriting. The tool instructions require a successful result with actual saved files before reporting completion.
 
+## 本机生图代理
+
+生图请求可在设备本地的 `~/.pi/agent/image-generation.local.json` 配置 HTTP(S) CONNECT 代理；此文件保留在本机 overlay 中，不放进同步源目录，也不修改共享模型或系统代理。例如本机 Clash 已监听 7897 时：
+
+```json
+{ "proxyUrl": "http://127.0.0.1:7897" }
+```
+
+只读取该文件的 `proxyUrl`；不覆盖模型、Provider、参考图或提示词。参考图上传、任务提交、轮询、图片下载及同步生成/编辑使用同一代理，且不设置全局 dispatcher 或环境变量。显式代理失败时停止，不回落直连，也不重试付费提交；连接错误标明阶段和底层错误码。未配置时保持原有 fetch 路径。代理仅接受 HTTP(S) URL，不包含路径、查询或 fragment；不要在日志中输出代理凭据。运行依赖为共享 npm 运行时中的 `undici@8.11.0`。
+
 ## 输出选项兼容
 
 `gpt-image-2` 正常支持生图。对未暴露背景/格式控制字段的后端，`background=auto/opaque`、默认或显式 PNG 及 PNG 的压缩值会自动省略，不会阻止生成或切换模型；显式透明背景、JPEG/WebP 等非默认要求若无法兑现，会报告具体选项，而不是静默忽略。APIMart 本地参考图统一先上传为 URL：GPT Image 2 最多 15 张，2.5 最多 16 张。
