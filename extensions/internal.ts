@@ -136,6 +136,11 @@ export function resolveGenParams(
 	if (!cap) return { size, resolution, quality, adjustments };
 
 	if (size) {
+		// A model switch can leave a ratio default inherited from the async backend.
+		if (isGptImage25(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
+			adjustments.push({ parameter: "size", requested: size, resolved: "auto" });
+			size = "auto";
+		}
 		const supported = cap.ratios ?? cap.pixelSizes;
 		const matched = matchingCapabilityValue(size, supported);
 		if (matched) {

@@ -36,9 +36,16 @@ describe("resolveGenParams", () => {
 				assert.equal(resolveGenParams(model, size, undefined, "max", undefined, undefined, undefined, "sync").size, size);
 			}
 		});
+		it(`${model}: normalizes inherited ratio defaults after switching from APIMart`, () => {
+			const result = resolveGenParams(model, "16:9", "2k", "high", undefined, undefined, undefined, "sync");
+			assert.equal(result.size, "auto");
+			assert.equal(result.resolution, undefined);
+			assert.equal(result.quality, "high");
+			assert.deepEqual(result.adjustments[0], { parameter: "size", requested: "16:9", resolved: "auto" });
+		});
 		it(`${model}: rejects invalid custom dimensions rather than silently downgrading`, () => {
 			for (const size of ["16:9", "1025x1024", "512x512", "3840x3840", "4096x1024", "3072x512", "0x1024", "banana"]) {
-				assert.throws(() => resolveGenParams(model, size, undefined, undefined, undefined, undefined, undefined, "sync"), /GPT Image 2.5 size/);
+				assert.throws(() => resolveGenParams(model, undefined, undefined, undefined, size, undefined, undefined, "sync"), /GPT Image 2.5 size/);
 			}
 		});
 	}
