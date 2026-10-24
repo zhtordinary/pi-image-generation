@@ -131,12 +131,12 @@ export default function activate(pi: any) {
 			], { description: "Optional quality preference; xhigh/max require GPT Image 2.5. The runtime normalizes it against the active backend/model." })),
 			background: Type.Optional(Type.Union([
 				Type.Literal("auto"), Type.Literal("opaque"), Type.Literal("transparent"),
-			], { description: "GPT Image 2.5 sync only. Transparent backgrounds require png or webp output." })),
+			], { description: "GPT Image 2.5 only. Transparent backgrounds require png or webp output." })),
 			output_format: Type.Optional(Type.Union([
 				Type.Literal("png"), Type.Literal("jpeg"), Type.Literal("webp"),
-			], { description: "GPT Image 2.5 sync output format; defaults to png." })),
+			], { description: "GPT Image 2.5 output format; defaults to png." })),
 			output_compression: Type.Optional(Type.Integer({ minimum: 0, maximum: 100,
-				description: "GPT Image 2.5 sync only. JPEG/WebP compression quality (integer 0–100); ignored for PNG/default PNG.",
+				description: "GPT Image 2.5 JPEG/WebP compression quality (integer 0–100); ignored for PNG/default PNG.",
 			})),
 			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1 })),
 			image_urls: Type.Optional(Type.Array(Type.String({
@@ -221,9 +221,6 @@ export default function activate(pi: any) {
 				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(extCtx.sessionManager, config, usage);
 				let files: string[];
 				if (config.genBackend === "async-task") {
-					if (params.background !== undefined || params.output_format !== undefined || params.output_compression !== undefined) {
-						throw new Error("Output options are supported only for GPT Image 2.5 on the sync backend.");
-					}
 					files = await generateWithAsyncTask(
 						config,
 						{
@@ -231,6 +228,9 @@ export default function activate(pi: any) {
 							size: params.size,
 							resolution: params.resolution,
 							quality: params.quality,
+							background: params.background,
+							output_format: params.output_format,
+							output_compression: params.output_compression,
 							onUsage,
 							n: params.n,
 							imageUrls,

@@ -123,6 +123,49 @@ describe("generation-only tool routing", () => {
 		}
 	});
 
+	for (const model of ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]) {
+		it(`uses APIMart upload -> JSON task -> poll -> download for ${model}`, async (t) => {
+			const projectDir = join(root, ".pi"); await mkdir(projectDir, { recursive: true });
+			const projectConfig = join(projectDir, "image-generation.json");
+			await writeFile(projectConfig, JSON.stringify({ providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } }));
+			t.after(() => rm(projectConfig, { force: true }));
+			const h = harness();
+			const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getEntries: () => [
+				{ type: "custom", customType: "image-generation-config", data: { genProvider: "apimart", genModelId: model, genBackend: "sync" } },
+			] } };
+			const calls: string[] = [];
+			t.mock.method(globalThis, "fetch", async (url, init) => {
+				calls.push(String(url));
+				if (calls.length === 1) {
+					assert.equal(String(url), "https://fixture.invalid/v1/uploads/images");
+					assert.equal((init!.body as FormData).getAll("file").length, 1);
+					return Response.json({ url: "https://fixture.invalid/uploaded.jpg" });
+				}
+				if (calls.length === 2) {
+					assert.equal(String(url), "https://fixture.invalid/v1/images/generations");
+					const body = JSON.parse(init!.body as string);
+					assert.equal(body.model, model); assert.equal(body.size, "3:4"); assert.equal(body.resolution, "2k");
+					assert.equal(body.quality, "high"); assert.equal(body.output_format, "png");
+					assert.equal(body.background, "opaque"); assert.equal(Object.hasOwn(body, "output_compression"), false);
+					assert.deepEqual(body.image_urls, ["https://fixture.invalid/uploaded.jpg"]);
+					return Response.json({ data: [{ task_id: "fixture-task" }] });
+				}
+				if (calls.length === 3) {
+					assert.equal(String(url), "https://fixture.invalid/v1/tasks/fixture-task?language=en");
+					return Response.json({ data: { status: "completed", result: { images: [{ url: ["https://fixture.invalid/result.png"] }] } } });
+				}
+				assert.equal(calls.length, 4); assert.equal(String(url), "https://fixture.invalid/result.png");
+				return new Response(png, { headers: { "content-type": "image/png" } });
+			});
+			await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, ctx);
+			const result = await h.tool.execute("fixture-apimart", { prompt: "travel-journal fixture", action: "generate",
+				reference_mode: "selected_current", reference_indices: [0], size: "3:4", resolution: "2k", quality: "high",
+				background: "opaque", output_format: "png", output_compression: 90, n: 1,
+			}, undefined, undefined, ctx);
+			assertSuccess(result); assert.equal(calls.length, 4);
+		});
+	}
+
 	it("keeps attachments first, deduplicates paths, and accepts quoted spaces and relative paths", async (t) => {
 		const h = harness(); const fetch = mockProvider(t);
 		await h.hooks.get("before_agent_start")({

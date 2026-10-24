@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	extForMime,
+	generateWithAsyncTask,
 	generateWithSync,
+	generationCapabilities,
 	mimeForExt,
 	normalizeImageGenerationUsage,
 	recordGenerationUsage,
@@ -75,6 +77,45 @@ describe("resolveGenParams", () => {
 		assert.equal(res.quality, "high");
 		assert.equal(res.resolution, undefined);
 		assert.equal(res.adjustments.length, 0);
+	});
+});
+
+describe("APIMart GPT Image 2.5 protocol", () => {
+	it("selects the provider's asynchronous protocol instead of the model's native sync default", () => {
+		for (const genModelId of ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]) {
+			const config = resolveEffectiveConfig([{ type: "custom", customType: "image-generation-config", data: {
+				genProvider: "apimart", genModelId, genBackend: "sync",
+			} }], agentDir);
+			assert.equal(config.genBackend, "async-task");
+			assert.ok(generationCapabilities("async-task", genModelId)?.ratios?.includes("3:4"));
+			const params = resolveGenParams(genModelId, "3:4", "2k", "max", undefined, undefined, undefined, "async-task");
+			assert.equal(params.size, "3:4");
+			assert.equal(params.resolution, "2k");
+			assert.equal(params.quality, "max");
+		}
+	});
+
+	it("does not submit a paid task when reference upload fails or omits its URL", async (t) => {
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2.5-flare",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		const png = "data:image/png;base64,iVBORw0KGgo=";
+		let calls = 0;
+		t.mock.method(globalThis, "fetch", async (url) => {
+			assert.equal(String(url), "https://fixture.invalid/v1/uploads/images"); calls++;
+			return calls === 1 ? Response.json({ error: "fixture upload failure" }, { status: 400 }) : Response.json({});
+		});
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: [png] }), /upload failed/i);
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: [png] }), /valid.*URL/i);
+		assert.equal(calls, 2);
+	});
+
+	it("validates reference count and upload formats before network access", async (t) => {
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2.5-flare",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: Array(17).fill("https://fixture.invalid/ref.png") }), /16 reference/);
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: ["data:text/plain;base64,c2VjcmV0"] }), /reference.*format/i);
+		assert.equal(fetch.mock.callCount(), 0);
 	});
 });
 
