@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { after, describe, it } from "node:test";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { createRequire, registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { localImageToDataUri, resolveGenerationReferences } from "../internal.ts";
+
+// Resolve Pi's existing peer dependency; Node loads TypeScript without a test loader.
+const runtime = createRequire(import.meta.url);
+const typebox = runtime.resolve("typebox", { paths: [
+	join(homedir(), ".pi/agent/npm"), join(homedir(), ".local/share/pi-web-reader/current"),
+] });
+const resolver = registerHooks({
+	resolve(specifier, context, nextResolve) {
+		return specifier === "typebox"
+			? { url: pathToFileURL(typebox).href, shortCircuit: true }
+			: nextResolve(specifier, context);
+	},
+});
+const { default: activate } = await import("../index.ts").finally(() => resolver.deregister());
+const root = await mkdtemp(join(tmpdir(), "pi-generation-routing-"));
+const agentDir = join(root, "agent");
+await mkdir(agentDir);
+await writeFile(join(agentDir, "image-generation.json"), JSON.stringify({
+	defaultProvider: "fixture", defaultModelId: "gpt-image-2.5-flare",
+	outputDir: join(root, "output"), providers: { fixture: { baseUrl: "https://fixture.invalid/v1" } },
+}));
+await writeFile(join(agentDir, "multimodal-proxy.json"), JSON.stringify({ genEnabled: "on" }));
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(async () => {
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	await rm(root, { recursive: true, force: true });
+});
+const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const photo = join(root, "圣家堂.png");
+const spacedPhoto = join(root, "旅行 图.png");
+await writeFile(photo, png);
+const spacedPng = Buffer.concat([png, Buffer.from([1])]);
+const attachmentPng = Buffer.concat([png, Buffer.from([2])]);
+await writeFile(spacedPhoto, spacedPng);
+
+function harness() {
+	const hooks = new Map<string, any>();
+	const tools: any[] = [];
+	const commands: string[] = [];
+	activate({
+		on: (name: string, handler: any) => hooks.set(name, handler),
+		registerTool: (tool: any) => tools.push(tool),
+		registerCommand: (name: string) => commands.push(name),
+	});
+	const ctx = {
+		cwd: root, signal: new AbortController().signal,
+		sessionManager: { getEntries: () => [], appendCustomEntry: () => undefined },
+	};
+	return { hooks, tools, commands, ctx, tool: tools[0] };
+}
+
+function mockProvider(t: any) {
+	return t.mock.method(globalThis, "fetch", async () =>
+		Response.json({ data: [{ b64_json: png.toString("base64") }] }));
+}
+
+async function generate(h: ReturnType<typeof harness>, params: Record<string, unknown> = {}, ctx = h.ctx) {
+	return h.tool.execute("fixture-call", {
+		prompt: "photo-to-watercolor fixture", action: "generate", reference_mode: "auto_current", ...params,
+	}, undefined, undefined, ctx);
+}
+
+function assertSuccess(result: any) {
+	assert.match(result.content[0].text, /^Successfully generated 1 image/);
+}
+
+describe("generation-only tool routing", () => {
+	it("exposes photo redraw and image-producing Skill execution with honest completion rules", () => {
+		const h = harness();
+		const text = [h.tool.description, h.tool.promptSnippet, ...h.tool.promptGuidelines].join(" ");
+		for (const pattern of [/style transfer/i, /redraw/i, /image-producing Skill/i,
+			/reading.*preparation/i, /prompt-only/i, /successful.*saved/i]) assert.match(text, pattern);
+		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image"]);
+		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
+	});
+
+	it("captures references without analysis, file loading, network calls, or prompt/image rewriting", async (t) => {
+		const h = harness();
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+		const event = { prompt: "只分析这张图 @/missing/reference.png", images: [], systemPrompt: "unchanged" };
+		const original = structuredClone(event);
+		const result = await h.hooks.get("before_agent_start")(event, h.ctx);
+		assert.equal(result, undefined);
+		assert.deepEqual(event, original);
+		assert.equal(fetch.mock.callCount(), 0);
+		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "message"]);
+	});
+
+	it("passes an @CJK path from a drawing Skill request to the configured editing backend", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `<skill name="drawing">Example @/missing/decoy.png</skill>\n@${photo}` }, h.ctx);
+		assertSuccess(await generate(h));
+		assert.equal(String(fetch.mock.calls[0].arguments[0]), "https://fixture.invalid/v1/images/edits");
+		const form = fetch.mock.calls[0].arguments[1].body as FormData;
+		assert.equal(form.getAll("image[]").length, 1);
+		assert.deepEqual(Buffer.from(await (form.get("image[]") as Blob).arrayBuffer()), png);
+	});
+
+	it("keeps attachments first, deduplicates paths, and accepts quoted spaces and relative paths", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({
+			prompt: `@"${spacedPhoto}" @"${spacedPhoto}" @./圣家堂.png`,
+			images: [{ data: attachmentPng.toString("base64"), mimeType: "image/png" }],
+		}, h.ctx);
+		assertSuccess(await generate(h, { reference_mode: "selected_current", reference_indices: [2, 0, 1] }));
+		const form = fetch.mock.calls[0].arguments[1].body as FormData;
+		const uploaded = await Promise.all(form.getAll("image[]").map(async (image) => Buffer.from(await (image as Blob).arrayBuffer())));
+		assert.deepEqual(uploaded, [png, attachmentPng, spacedPng]);
+	});
+
+	it("reuses the latest reference on a text-only retry, including edit's default mode", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		await h.hooks.get("before_agent_start")({ prompt: "继续" }, h.ctx);
+		assertSuccess(await generate(h, { action: "edit", reference_mode: undefined }));
+		assert.equal(String(fetch.mock.calls[0].arguments[0]), "https://fixture.invalid/v1/images/edits");
+	});
+
+	it("loads only selected paths and leaves reference_mode=none as pure text-to-image", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo} @/missing/unselected.png` }, h.ctx);
+		assertSuccess(await generate(h, { reference_mode: "selected_current", reference_indices: [0] }));
+		assertSuccess(await generate(h, { reference_mode: "none" }));
+		assert.equal(String(fetch.mock.calls[1].arguments[0]), "https://fixture.invalid/v1/images/generations");
+	});
+
+	it("does not capture bare paths, remote URLs, or extension-prefix decoys", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `${photo} @https://example.invalid/photo.png @${photo}.bak @${photo}文件` }, h.ctx);
+		const result = await generate(h);
+		assert.match(result.content[0].text, /No image/i);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("keeps references isolated between sessions", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		const other = { ...h.ctx, sessionManager: { getEntries: () => [], appendCustomEntry: () => undefined } };
+		await h.hooks.get("before_agent_start")({ prompt: "继续" }, other);
+		const result = await generate(h, {}, other);
+		assert.match(result.content[0].text, /No image/i);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("reports missing, non-image, and oversized local references before any provider request", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		const invalid = join(root, "invalid.png"); await writeFile(invalid, "not an image");
+		const oversized = join(root, "oversized.png"); await writeFile(oversized, png); await truncate(oversized, 50 * 1024 * 1024 + 1);
+		const directory = join(root, "directory.png"); await mkdir(directory);
+		const audio = join(root, "audio.png"); await writeFile(audio, "RIFF1234WAVE");
+		for (const [path, error] of [[join(root, "missing.png"), /ENOENT/], [invalid, /image format/i],
+			[oversized, /50 MB/i], [directory, /regular file/i], [audio, /image format/i]] as const) {
+			await h.hooks.get("before_agent_start")({ prompt: `@${path}` }, h.ctx);
+			const result = await generate(h);
+			assert.match(result.content[0].text, error);
+			assert.equal(result.isError, true);
+		}
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("marks disabled generation and provider responses without saved files as failures", async (t) => {
+		const h = harness();
+		const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{}] }));
+		const off = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getEntries: () => [
+			{ type: "custom", customType: "image-generation-config", data: { genEnabled: "off" } },
+		] } };
+		const disabled = await h.tool.execute("fixture-off", { prompt: "fixture", action: "generate", reference_mode: "none" }, undefined, undefined, off);
+		assert.equal(disabled.isError, true);
+		assert.equal(fetch.mock.callCount(), 0);
+		const empty = await generate(h, { reference_mode: "none" });
+		assert.match(empty.content[0].text, /No generated image files/);
+		assert.equal(empty.isError, true);
+		assert.equal(fetch.mock.callCount(), 1);
+	});
+
+	it("preserves supported image MIME types when reading selected local files", async () => {
+		for (const [extension, bytes, mime] of [
+			["gif", Buffer.from("GIF89a"), "image/gif"], ["bmp", Buffer.from("BM"), "image/bmp"],
+			["webp", Buffer.from("RIFF1234WEBP"), "image/webp"], ["jpg", Buffer.from([255, 216, 255]), "image/jpeg"],
+		] as const) {
+			const file = join(root, `format.${extension}`); await writeFile(file, bytes);
+			assert.equal(await localImageToDataUri(file, root), `data:${mime};base64,${bytes.toString("base64")}`);
+		}
+	});
+});
+
+describe("generation reference selection validation", () => {
+	const image = { data: "fixture", mimeType: "image/png" };
+	it("rejects edits with no reference and contradictory none mode", () => {
+		assert.throws(() => resolveGenerationReferences("edit", undefined, undefined, [], []), /No image/);
+		assert.throws(() => resolveGenerationReferences("edit", "none", undefined, [image], []), /requires a reference/);
+	});
+	it("rejects missing, out-of-range, duplicate, or misplaced indices", () => {
+		for (const indices of [undefined, [], [-1], [1], [0, 0], [0.5]]) {
+			assert.throws(() => resolveGenerationReferences("generate", "selected_current", indices, [image], []), /reference_indices/);
+		}
+		assert.throws(() => resolveGenerationReferences("generate", "all_current", [0], [image], []), /reference_indices/);
+		assert.equal(resolveGenerationReferences("generate", "selected_current", [0], [image], []).images[0].image, image);
+	});
+});

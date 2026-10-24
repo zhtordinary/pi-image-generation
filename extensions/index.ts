@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { basename } from "node:path";
 import {
+	collectGenerationReferences,
 	dataUriToBytes,
 	downloadToFile,
 	generateWithAsyncTask,
@@ -15,11 +16,12 @@ import {
 	resolveGenerationReferences,
 	type GenerationAction,
 	type GenerationReferenceMode,
+	type GenerationReference,
 } from "./internal.ts";
 
 interface SessionImageState {
-	currentTurnImages: Array<{ data: string; mimeType: string }>;
-	recentTurnImages: Array<{ data: string; mimeType: string }>;
+	currentTurnReferences: GenerationReference[];
+	recentTurnReferences: GenerationReference[];
 	genCallCount: number;
 	pendingGeneratedImageLinks?: string[];
 	pendingGeneratedImages?: Array<{ type: "image"; data: string; mimeType: string }>;
@@ -32,8 +34,8 @@ export default function activate(pi: any) {
 		let state = sessionStates.get(ctx.sessionManager);
 		if (!state) {
 			state = {
-				currentTurnImages: [],
-				recentTurnImages: [],
+				currentTurnReferences: [],
+				recentTurnReferences: [],
 				genCallCount: 0,
 			};
 			sessionStates.set(ctx.sessionManager, state);
@@ -41,19 +43,16 @@ export default function activate(pi: any) {
 		return state;
 	}
 
-	// Track images attached by user in current/recent turn for reference-guided generation
+	// Keep generation references local; files are loaded only by generate_image.
 	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
 		const state = getSessionState(ctx);
 		state.genCallCount = 0;
 		state.pendingGeneratedImageLinks = undefined;
 		state.pendingGeneratedImages = undefined;
 
-		const images = event.images ?? [];
-		if (images.length > 0) {
-			state.currentTurnImages = images.map((img: any) => ({ data: img.data, mimeType: img.mimeType }));
-			state.recentTurnImages = state.currentTurnImages;
-		} else {
-			state.currentTurnImages = [];
+		state.currentTurnReferences = collectGenerationReferences(event.prompt ?? "", event.images ?? []);
+		if (state.currentTurnReferences.length > 0) {
+			state.recentTurnReferences = state.currentTurnReferences;
 		}
 	});
 
@@ -82,14 +81,22 @@ export default function activate(pi: any) {
 		name: "generate_image",
 		label: "generate_image",
 		description:
-			"Generate a new image or edit reference images when the user explicitly requests image generation or editing. " +
-			"Supports pure text-to-image, reference-guided generation, and edits using current or recent attachments or explicit image_urls. " +
-			"Optional generation parameters are normalized by the runtime.",
-		promptSnippet: "Generate or edit images only when explicitly requested by the user.",
+			"Generate or edit an image via the configured image-generation model and save image files to the configured output directory. " +
+			"Use this tool to execute explicit image requests, including an image-producing Skill supplied with reference photos. " +
+			"Covers text-to-image, photo-to-watercolor illustration, reinterpretation, style transfer, redraw, and reference edits. " +
+			"action=generate creates a new image and may use references as semantic input; action=edit modifies the reference. " +
+			"Optional size, resolution, and quality are normalized against the configured backend/model. " +
+			"If generation is disabled, ask the user to enable the Reader switch or /image-gen on.",
+		promptSnippet: "Use generate_image to execute requested image creation/editing, including image-producing Skills and photo redraws.",
 		promptGuidelines: [
-			"Call generate_image only for an explicit user request to generate or edit an image.",
-			"For pure text-to-image use action=generate with reference_mode=none. Reference-guided creation may use action=generate with references; use action=edit when modifying the reference image itself.",
-			"Use auto_current, all_current, or selected_current for attached images; auto_current may fall back to the most recent non-empty image turn, and selected_current requires reference_indices. Use image_urls only for explicitly supplied local paths or http(s) URLs; do not combine them with automatic reference selection or infer paths from image content.",
+			"Call generate_image for an explicit image creation/editing request or an explicitly invoked image-producing Skill. A drawing Skill plus a supplied reference photo is an image request unless the user limits delivery to prompts, analysis, or a plan.",
+			"For prompt-only, analysis-only, or planning-only requests, deliver text without calling generate_image. Attaching an image alone is not permission to generate.",
+			"Reading or describing a reference image is preparation, not image generation; use this tool to produce the requested image.",
+			"For pure text-to-image use action=generate with reference_mode=none. For a new reinterpretation, style transfer, or redraw use action=generate with references; use action=edit to modify the reference itself.",
+			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
+			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
+			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
+			"Report generation as complete only after a successful tool result with saved image files. Keep the actual returned file links. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
 		parameters: Type.Object({
 			prompt: Type.String({ description: "What to draw or how to edit" }),
@@ -102,10 +109,10 @@ export default function activate(pi: any) {
 				Type.Literal("auto_current"),
 				Type.Literal("all_current"),
 				Type.Literal("selected_current"),
-			], { description: "Reference selection mode for current-turn attachments. none uses no automatic references; auto_current may fall back to the most recent non-empty image turn." })),
+			], { description: "Select current user references: attachments followed by explicit @local-image paths. none uses no references; auto_current may reuse the most recent non-empty reference turn." })),
 			reference_indices: Type.Optional(Type.Array(Type.Integer({ minimum: 0 }), {
 				maxItems: 10,
-				description: "0-based current-turn image indices for selected_current; preserve the user attachment order.",
+				description: "0-based current reference indices for selected_current: attachments first, then explicit @local-image paths in user-text order.",
 			})),
 			size: Type.Optional(Type.String({
 				description:
@@ -144,6 +151,7 @@ export default function activate(pi: any) {
 
 			if (config.genEnabled !== "on") {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: "Error: image generation is OFF for this session. Enable it (Reader switch or /image-gen on) and try again.",
@@ -152,6 +160,7 @@ export default function activate(pi: any) {
 			}
 			if (!config.genProvider || !config.genModelId) {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: "Error: no image-generation model set. Configure one in Reader settings or image-generation.json.",
@@ -160,6 +169,7 @@ export default function activate(pi: any) {
 			}
 			if (!params.prompt?.trim()) {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: "Error: prompt is required and must be non-empty.",
@@ -171,6 +181,7 @@ export default function activate(pi: any) {
 			state.genCallCount++;
 			if (state.genCallCount > MAX_GEN_CALLS_PER_TURN) {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: `Error: generate_image call limit reached (${MAX_GEN_CALLS_PER_TURN} per turn). Stop retrying this turn.`,
@@ -200,10 +211,11 @@ export default function activate(pi: any) {
 						action,
 						referenceMode,
 						params.reference_indices,
-						state.currentTurnImages,
-						state.recentTurnImages,
+						state.currentTurnReferences,
+						state.recentTurnReferences,
 					);
-					imageUrls = resolution.images.map(({ image }) => `data:${image.mimeType};base64,${image.data}`);
+					imageUrls = await Promise.all(resolution.images.map(({ image }) =>
+						"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
 				}
 
 				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(extCtx.sessionManager, config, usage);
@@ -245,6 +257,7 @@ export default function activate(pi: any) {
 					);
 				}
 
+				if (files.length === 0) throw new Error("No generated image files were saved.");
 				const inlineImages = await Promise.all(files.map((file) => readGeneratedImageContent(file)));
 				const lines = files.map((p) => `![${basename(p)}](${p})`);
 				state.pendingGeneratedImageLinks = lines;
@@ -258,6 +271,7 @@ export default function activate(pi: any) {
 				};
 			} catch (err) {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: `Error during image generation: ${err instanceof Error ? err.message : String(err)}`,

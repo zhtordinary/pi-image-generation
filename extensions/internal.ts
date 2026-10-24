@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -36,6 +36,7 @@ export interface EffectiveGenConfig {
 
 export type GenerationAction = "generate" | "edit";
 export type GenerationReferenceMode = "none" | "auto_current" | "all_current" | "selected_current";
+export type GenerationReference = { data: string; mimeType: string } | { path: string };
 
 export interface GenerationCapabilities {
 	backends: readonly GenerationBackend[];
@@ -335,8 +336,10 @@ export function dataUriToBytes(dataUri: string): { bytes: Uint8Array; mimeType: 
 export function sniffImageExt(bytes: Uint8Array, fallback = ".png"): string {
 	if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return ".png";
 	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return ".jpg";
-	if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) return ".webp";
+	if (bytes.length >= 12 && Buffer.from(bytes.subarray(0, 4)).toString("ascii") === "RIFF"
+		&& Buffer.from(bytes.subarray(8, 12)).toString("ascii") === "WEBP") return ".webp";
 	if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return ".bmp";
+	if (/^GIF8[79]a$/.test(Buffer.from(bytes.subarray(0, 6)).toString("ascii"))) return ".gif";
 	return fallback;
 }
 
@@ -345,6 +348,7 @@ export function extForMime(mime: string): string {
 	if (lower.includes("jpeg") || lower.includes("jpg")) return ".jpg";
 	if (lower.includes("webp")) return ".webp";
 	if (lower.includes("gif")) return ".gif";
+	if (lower.includes("bmp")) return ".bmp";
 	return ".png";
 }
 
@@ -353,13 +357,18 @@ export function mimeForExt(ext: string): string {
 	if (lower === ".jpg" || lower === ".jpeg") return "image/jpeg";
 	if (lower === ".webp") return "image/webp";
 	if (lower === ".gif") return "image/gif";
+	if (lower === ".bmp") return "image/bmp";
 	return "image/png";
 }
 
 export async function localImageToDataUri(filePath: string, cwd: string): Promise<string> {
 	const fullPath = resolve(cwd, expandLeadingTilde(filePath));
+	const info = await stat(fullPath);
+	if (!info.isFile()) throw new Error("Reference image must be a regular file.");
+	if (info.size > 50 * 1024 * 1024) throw new Error("Reference image exceeds the 50 MB limit.");
 	const bytes = await readFile(fullPath);
-	const ext = extname(fullPath);
+	const ext = sniffImageExt(bytes, "");
+	if (!ext) throw new Error("Unsupported reference image format: expected PNG, JPEG, WebP, GIF, or BMP.");
 	const mime = mimeForExt(ext);
 	return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
 }
@@ -405,32 +414,58 @@ export async function readGeneratedImageContent(filePath: string): Promise<{ typ
 	};
 }
 
-export function resolveGenerationReferences(
+/** Capture explicit user references without reading files or rewriting the prompt. */
+export function collectGenerationReferences(
+	prompt: string,
+	images: Array<{ data: string; mimeType: string }>,
+): GenerationReference[] {
+	const references: GenerationReference[] = images.map(({ data, mimeType }) => ({ data, mimeType }));
+	const paths = new Set<string>();
+	const userText = prompt.replace(/<skill\b[^>]*>[\s\S]*?<\/skill>/gi, "");
+	const mentions = /(?:^|[\s(])@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`<>()[\]]+))/g;
+	for (const match of userText.matchAll(mentions)) {
+		const path = (match[1] ?? match[2] ?? match[3]).replace(/[，。；！？,;!?]+$/u, "");
+		if (/^[a-z][a-z0-9+.-]*:/i.test(path) || !/\.(?:png|jpe?g|webp|gif|bmp)$/i.test(path) || paths.has(path)) continue;
+		paths.add(path);
+		references.push({ path });
+	}
+	return references;
+}
+
+export function resolveGenerationReferences<T>(
 	action: GenerationAction | undefined,
 	mode: GenerationReferenceMode | undefined,
-	indices: number[] | undefined,
-	currentTurnImages: Array<{ data: string; mimeType: string }>,
-	recentTurnImages: Array<{ data: string; mimeType: string }>,
-): { images: Array<{ image: { data: string; mimeType: string } }>; source: "none" | "current_turn" | "recent_turn" } {
-	if (mode === "none") return { images: [], source: "none" };
-
-	if (mode === "selected_current") {
-		const idxs = indices ?? [];
-		const selected = idxs.map((i) => currentTurnImages[i]).filter(Boolean).map((img) => ({ image: img }));
-		return { images: selected, source: "current_turn" };
+	indices: readonly number[] | undefined,
+	currentTurnImages: readonly T[],
+	recentTurnImages: readonly T[],
+): { images: Array<{ image: T }>; source: "none" | "current_turn" | "recent_turn" } {
+	const effectiveAction = action ?? (mode && mode !== "none" ? "edit" : "generate");
+	const effectiveMode = mode ?? (effectiveAction === "edit" ? "auto_current" : "none");
+	if (effectiveAction === "edit" && effectiveMode === "none") {
+		throw new Error('action="edit" requires a reference image or explicit image_urls.');
 	}
+	if (indices?.length && effectiveMode !== "selected_current") {
+		throw new Error('reference_indices is only valid with reference_mode="selected_current".');
+	}
+	if (effectiveMode === "none") return { images: [], source: "none" };
 
-	if (mode === "all_current" || action === "edit" || (mode === "auto_current" && currentTurnImages.length > 0)) {
-		if (currentTurnImages.length > 0) {
-			return { images: currentTurnImages.map((img) => ({ image: img })), source: "current_turn" };
+	const useRecent = effectiveMode === "auto_current" && currentTurnImages.length === 0 && recentTurnImages.length > 0;
+	const available = useRecent ? recentTurnImages : currentTurnImages;
+	const source = useRecent ? "recent_turn" : "current_turn";
+	if (available.length === 0) throw new Error("No image reference is available. Attach an image or pass explicit image_urls.");
+	if (effectiveMode !== "selected_current") {
+		return { images: available.map((image) => ({ image })), source };
+	}
+	if (!indices?.length) throw new Error('reference_mode="selected_current" requires reference_indices.');
+	const seen = new Set<number>();
+	const selected = indices.map((index) => {
+		if (!Number.isInteger(index) || index < 0 || index >= available.length || seen.has(index)) {
+			throw new Error(`reference_indices contains invalid or duplicate index ${index}.`);
 		}
-	}
-
-	if (mode === "auto_current" && recentTurnImages.length > 0) {
-		return { images: recentTurnImages.map((img) => ({ image: img })), source: "recent_turn" };
-	}
-
-	return { images: [], source: "none" };
+		seen.add(index);
+		return { image: available[index] };
+	});
+	return { images: selected, source };
 }
 
 export interface ImageGenerationUsage {

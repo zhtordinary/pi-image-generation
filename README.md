@@ -4,7 +4,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 
 ## Features
 
-- **`generate_image` Agent Tool**: Native text-to-image and reference-guided editing.
+- **`generate_image` Agent Tool**: Text-to-image, photo redraws, style transfer, and reference-guided editing through the configured image model. Explicit image-producing Skill requests use this tool; prompt-only, analysis-only, and planning-only requests remain text-only.
 - **`/imagine <prompt>` Command**: CLI command to quickly generate images to the output directory.
 - **`/image-gen on|off` Command**: Session switch for image generation.
 - **Dual Protocols**:
@@ -16,7 +16,8 @@ Standalone image generation extension for Pi and Pi-Web Reader.
   - Generation switch precedence: session override > `multimodal-proxy.shared.json` > `multimodal-proxy.json` > off.
   - Supports project-scoped output directory overrides (`<cwd>/.pi/image-generation.json` / `<cwd>/.pi/multimodal-proxy.json`).
   - Reads providers from `~/.pi/agent/image-generation.json`.
-- **Pure & Lightweight**: Zero multimodal proxy overhead, zero prompt text pollution, zero image resize hints.
+- **Generation References**: Attachments and explicit `@local-image` paths are available to `auto_current`, `all_current`, and `selected_current`; attachments come first, followed by paths in user-text order. Quote paths containing spaces as `@"Pictures/travel photo.png"`. Skill-body examples and bare paths are not auto-captured; explicit `image_urls` remains available. Selected local files are read only when `generate_image` runs and must be PNG/JPEG/WebP/GIF/BMP files up to 50 MB. Missing or invalid requested references fail instead of silently becoming text-to-image.
+- **Image-only Scope**: No vision proxy, automatic image analysis, compression, video/audio handling, or prompt/image rewriting. The tool instructions require a successful result with actual saved files before reporting completion.
 
 ## GPT Image 2.5
 
@@ -29,7 +30,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 离线验证（不调用付费 API，测试使用独立临时 agent 配置）：
 
 ```bash
-node --test extensions/__tests__/image-gen.test.ts
+node --test extensions/__tests__/*.test.ts
 ```
 
 源码变更后须按共享 Package 流程快照；既有进程在明确授权的重载前仍使用原加载版本。
