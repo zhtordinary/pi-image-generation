@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -428,11 +429,49 @@ export function resolveGenerationReferences(
 	return { images: [], source: "none" };
 }
 
+export interface ImageGenerationUsage {
+	input: number;
+	output: number;
+	inputImage: number;
+	outputImage: number;
+	totalTokens: number;
+	usageAvailable: boolean;
+}
+
+export function normalizeImageGenerationUsage(value: unknown): ImageGenerationUsage {
+	const raw = value as { input_tokens?: unknown; output_tokens?: unknown; total_tokens?: unknown;
+		input_tokens_details?: { text_tokens?: unknown; image_tokens?: unknown } } | undefined;
+	const input = raw?.input_tokens;
+	const output = raw?.output_tokens;
+	const total = raw?.total_tokens;
+	const text = raw?.input_tokens_details?.text_tokens;
+	const image = raw?.input_tokens_details?.image_tokens;
+	const valid = [input, output, total, text, image].every((count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
+		&& (text as number) + (image as number) === input && (input as number) + (output as number) === total;
+	return valid
+		? { input: input as number, output: output as number, inputImage: image as number,
+			outputImage: output as number, totalTokens: total as number, usageAvailable: true }
+		: { input: 0, output: 0, inputImage: 0, outputImage: 0, totalTokens: 0, usageAvailable: false };
+}
+
+export function recordGenerationUsage(
+	manager: { appendCustomEntry: (type: string, data: unknown) => unknown },
+	config: EffectiveGenConfig,
+	usage: ImageGenerationUsage,
+): void {
+	// One custom event owns image billing; do not also return it as native tool usage.
+	manager.appendCustomEntry("image-generation-usage", {
+		version: 1, provider: config.genProvider, model: config.genModelId, usage,
+		usageEvent: { version: 1, id: `image-generation:${randomUUID()}`, relation: "origin" },
+	});
+}
+
 // ── Backend Execution ──────────────────────────────────────────────────────
 
 export async function generateWithAsyncTask(
 	config: EffectiveGenConfig,
-	opts: { prompt: string; size?: string; resolution?: string; quality?: string; n?: number; imageUrls?: string[]; filename?: string },
+	opts: { prompt: string; size?: string; resolution?: string; quality?: string; n?: number; imageUrls?: string[]; filename?: string;
+		onUsage?: (usage: ImageGenerationUsage) => void },
 	signal?: AbortSignal,
 ): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
@@ -517,6 +556,7 @@ export async function generateWithAsyncTask(
 		await new Promise((r) => setTimeout(r, 2000));
 	}
 
+	opts.onUsage?.(normalizeImageGenerationUsage(task.data?.usage ?? task.usage));
 	const resultImages = task.data?.result?.images ?? task.result?.images ?? [];
 	const urls: string[] = [];
 	for (const entry of resultImages) {
@@ -549,6 +589,7 @@ export interface SyncGenerationOptions {
 	background?: "auto" | "opaque" | "transparent";
 	output_format?: "png" | "jpeg" | "webp";
 	output_compression?: number;
+	onUsage?: (usage: ImageGenerationUsage) => void;
 }
 
 export async function generateWithSync(
@@ -611,7 +652,7 @@ export async function generateWithSync(
 			body: form,
 			signal,
 		});
-		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit");
+		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit", opts.onUsage);
 	}
 
 	const payload: Record<string, unknown> = {
@@ -631,16 +672,19 @@ export async function generateWithSync(
 		body: JSON.stringify(payload),
 		signal,
 	});
-	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen");
+	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen", opts.onUsage);
 }
 
-async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string): Promise<string[]> {
+async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string,
+	onUsage?: (usage: ImageGenerationUsage) => void): Promise<string[]> {
 	const text = await res.text();
 	let json: any = {};
 	try { json = JSON.parse(text); } catch {}
 	if (!res.ok) {
 		throw new Error(`Generation failed (${res.status}): ${text.slice(0, 300)}`);
 	}
+	// Preserve charged usage even if decoding or writing the returned image fails.
+	onUsage?.(normalizeImageGenerationUsage(json.usage));
 	const data = Array.isArray(json.data) ? json.data : [];
 	if (data.length === 0) throw new Error("No image data returned from provider");
 

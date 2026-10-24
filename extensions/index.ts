@@ -9,7 +9,9 @@ import {
 	localImageToDataUri,
 	MAX_GEN_CALLS_PER_TURN,
 	readGeneratedImageContent,
+	recordGenerationUsage,
 	resolveEffectiveConfig,
+	type ImageGenerationUsage,
 	resolveGenerationReferences,
 	type GenerationAction,
 	type GenerationReferenceMode,
@@ -204,6 +206,7 @@ export default function activate(pi: any) {
 					imageUrls = resolution.images.map(({ image }) => `data:${image.mimeType};base64,${image.data}`);
 				}
 
+				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(extCtx.sessionManager, config, usage);
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					if (params.background !== undefined || params.output_format !== undefined || params.output_compression !== undefined) {
@@ -216,6 +219,7 @@ export default function activate(pi: any) {
 							size: params.size,
 							resolution: params.resolution,
 							quality: params.quality,
+							onUsage,
 							n: params.n,
 							imageUrls,
 							filename: params.filename,
@@ -232,6 +236,7 @@ export default function activate(pi: any) {
 							background: params.background,
 							output_format: params.output_format,
 							output_compression: params.output_compression,
+							onUsage,
 							n: params.n,
 							imageUrls,
 							filename: params.filename,
@@ -280,11 +285,12 @@ export default function activate(pi: any) {
 
 			cmdCtx.ui.notify(`Generating image via ${config.genProvider}/${config.genModelId}...`, "info");
 			try {
+				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(cmdCtx.sessionManager, config, usage);
 				let files: string[];
 				if (config.genBackend === "async-task") {
-					files = await generateWithAsyncTask(config, { prompt }, cmdCtx.signal);
+					files = await generateWithAsyncTask(config, { prompt, onUsage }, cmdCtx.signal);
 				} else {
-					files = await generateWithSync(config, { prompt }, cmdCtx.signal);
+					files = await generateWithSync(config, { prompt, onUsage }, cmdCtx.signal);
 				}
 				cmdCtx.ui.notify(`Image saved: ${files.join(", ")}`, "info");
 			} catch (err) {
