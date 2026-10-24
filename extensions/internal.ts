@@ -370,7 +370,7 @@ export function resolveEffectiveConfig(
 
 // ── Image Encoding & Reference Helpers ─────────────────────────────────────
 
-export function dataUriToBytes(dataUri: string): { bytes: Uint8Array; mimeType: string } {
+export function dataUriToBytes(dataUri: string): { bytes: Uint8Array<ArrayBuffer>; mimeType: string } {
 	const m = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
 	if (!m) throw new Error("Invalid data URI");
 	return {
