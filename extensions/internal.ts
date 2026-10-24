@@ -655,7 +655,10 @@ export async function generateWithSync(
 	const outputOptions: Record<string, string | number> = {};
 	if (opts.background !== undefined) outputOptions.background = opts.background;
 	if (opts.output_format !== undefined) outputOptions.output_format = opts.output_format;
-	if (opts.output_compression !== undefined) outputOptions.output_compression = opts.output_compression;
+	// PNG does not use compression quality; keep its format and omit that field.
+	if (opts.output_compression !== undefined && (opts.output_format === "jpeg" || opts.output_format === "webp")) {
+		outputOptions.output_compression = opts.output_compression;
+	}
 	if (Object.keys(outputOptions).length > 0 && !isGptImage25(config.genModelId!)) {
 		throw new Error("Output options are supported only for GPT Image 2.5 on the sync backend.");
 	}
@@ -664,9 +667,8 @@ export async function generateWithSync(
 	}
 	if (opts.output_compression !== undefined && (
 		!Number.isInteger(opts.output_compression) || opts.output_compression < 0 || opts.output_compression > 100
-		|| !["jpeg", "webp"].includes(opts.output_format ?? "png")
 	)) {
-		throw new Error("output_compression requires jpeg or webp output and an integer from 0 to 100.");
+		throw new Error("output_compression must be an integer from 0 to 100.");
 	}
 
 	const headers: Record<string, string> = {};

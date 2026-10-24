@@ -136,7 +136,7 @@ export default function activate(pi: any) {
 				Type.Literal("png"), Type.Literal("jpeg"), Type.Literal("webp"),
 			], { description: "GPT Image 2.5 sync output format; defaults to png." })),
 			output_compression: Type.Optional(Type.Integer({ minimum: 0, maximum: 100,
-				description: "GPT Image 2.5 sync only. Requires explicit jpeg or webp output_format (0–100).",
+				description: "GPT Image 2.5 sync only. JPEG/WebP compression quality (integer 0–100); ignored for PNG/default PNG.",
 			})),
 			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1 })),
 			image_urls: Type.Optional(Type.Array(Type.String({

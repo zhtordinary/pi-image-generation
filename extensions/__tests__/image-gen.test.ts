@@ -241,14 +241,47 @@ describe("GPT Image 2.5 sync requests", () => {
 			});
 		}
 	}
+	for (const edit of [false, true]) {
+		for (const output_format of [undefined, "png"] as const) {
+			it(`omits PNG-only compression (${edit ? "edit" : "generation"}, format=${output_format ?? "default"})`, async (t) => {
+				const outputDir = await mkdtemp(join(tmpdir(), "pi-png-compression-"));
+				t.after(() => rm(outputDir, { recursive: true, force: true }));
+				const fetch = t.mock.method(globalThis, "fetch", async (_url, init) => {
+					if (edit) {
+						const form = init!.body as FormData;
+						assert.equal(form.has("output_compression"), false);
+						assert.equal(form.get("output_format"), output_format ?? null);
+					} else {
+						const body = JSON.parse(init!.body as string);
+						assert.equal(Object.hasOwn(body, "output_compression"), false);
+						assert.equal(body.output_format, output_format);
+					}
+					return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+				});
+				for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+					for (const output_compression of [0, 90]) {
+						const files = await generateWithSync({
+							genEnabled: "on", genProvider: "fixture", genModelId: model, outputDir,
+							providers: { fixture: { baseUrl: "https://fixture.invalid/v1" } },
+						}, { prompt: "PNG compression regression", output_format, output_compression,
+							...(edit ? { imageUrls: [`data:image/png;base64,${png.toString("base64")}`] } : {}),
+						});
+						assert.equal(files.length, 1);
+					}
+				}
+				assert.equal(fetch.mock.callCount(), 4);
+			});
+		}
+	}
 	it("rejects incompatible output options before calling the provider", async (t) => {
 		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
 		const config = { genEnabled: "on" as const, genProvider: "openai", genModelId: "gpt-image-2.5-flare",
 			outputDir: agentDir, providers: { openai: { baseUrl: "https://api.openai.com/v1" } } };
 		await assert.rejects(generateWithSync(config, { prompt: "test", background: "transparent", output_format: "jpeg" }), /Transparent/);
-		await assert.rejects(generateWithSync(config, { prompt: "test", output_compression: 50 }), /output_compression/);
 		for (const output_compression of [-1, 101, 1.5]) {
-			await assert.rejects(generateWithSync(config, { prompt: "test", output_format: "webp", output_compression }), /output_compression/);
+			for (const output_format of [undefined, "png", "jpeg", "webp"] as const) {
+				await assert.rejects(generateWithSync(config, { prompt: "test", output_format, output_compression }), /output_compression/);
+			}
 		}
 		await assert.rejects(generateWithSync({ ...config, genModelId: "gpt-image-2-vip" }, { prompt: "test", background: "opaque" }), /only for GPT Image 2.5/);
 		assert.equal(fetch.mock.callCount(), 0);

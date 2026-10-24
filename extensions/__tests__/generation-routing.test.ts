@@ -106,6 +106,23 @@ describe("generation-only tool routing", () => {
 		assert.deepEqual(Buffer.from(await (form.get("image[]") as Blob).arrayBuffer()), png);
 	});
 
+	it("accepts the source drawing's PNG plus 90/0 compression without changing output format", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		for (const output_compression of [90, 0]) {
+			assertSuccess(await generate(h, { reference_mode: "selected_current", reference_indices: [0],
+				background: "opaque", output_format: "png", output_compression, quality: "high", n: 1 }));
+		}
+		assert.equal(fetch.mock.callCount(), 2);
+		for (const call of fetch.mock.calls) {
+			const form = call.arguments[1].body as FormData;
+			assert.equal(form.get("model"), "gpt-image-2.5-flare");
+			assert.equal(form.get("output_format"), "png");
+			assert.equal(form.has("output_compression"), false);
+			assert.equal(form.getAll("image[]").length, 1);
+		}
+	});
+
 	it("keeps attachments first, deduplicates paths, and accepts quoted spaces and relative paths", async (t) => {
 		const h = harness(); const fetch = mockProvider(t);
 		await h.hooks.get("before_agent_start")({
