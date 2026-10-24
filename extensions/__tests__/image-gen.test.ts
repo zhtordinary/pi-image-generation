@@ -7,6 +7,8 @@ import {
 	extForMime,
 	generateWithSync,
 	mimeForExt,
+	normalizeImageGenerationUsage,
+	recordGenerationUsage,
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
 	resolveGenParams,
@@ -211,6 +213,46 @@ describe("GPT Image 2.5 sync requests", () => {
 		}
 		await assert.rejects(generateWithSync({ ...config, genModelId: "gpt-image-2-vip" }, { prompt: "test", background: "opaque" }), /only for GPT Image 2.5/);
 		assert.equal(fetch.mock.callCount(), 0);
+	});
+});
+
+describe("image usage persistence", () => {
+	const rawUsage = { input_tokens: 100, output_tokens: 1000, total_tokens: 1100,
+		input_tokens_details: { text_tokens: 60, image_tokens: 40 } };
+	it("validates text/image subsets instead of estimating absent usage", () => {
+		assert.deepEqual(normalizeImageGenerationUsage(rawUsage), {
+			input: 100, output: 1000, totalTokens: 1100, inputImage: 40, outputImage: 1000, usageAvailable: true,
+		});
+		for (const usage of [undefined, {}, { ...rawUsage, total_tokens: 1099 },
+			{ ...rawUsage, input_tokens_details: { text_tokens: 60, image_tokens: -1 } },
+			{ ...rawUsage, output_tokens: 1.5 }]) {
+			assert.equal(normalizeImageGenerationUsage(usage).usageAvailable, false);
+		}
+	});
+	for (const withUsage of [true, false]) {
+		it(`persists one auditable record before image postprocessing fails (usage=${withUsage})`, async (t) => {
+			const entries: any[] = [];
+			const manager = { appendCustomEntry: (type: string, data: unknown) => entries.push({ type, data }) };
+			const config = { genEnabled: "on" as const, genProvider: "openai", genModelId: "gpt-image-2.5-flare",
+				outputDir: agentDir, providers: { openai: { baseUrl: "https://api.openai.com/v1" } } };
+			t.mock.method(globalThis, "fetch", async () => Response.json({ data: [], ...(withUsage ? { usage: rawUsage } : {}) }));
+			await assert.rejects(generateWithSync(config, { prompt: "test", onUsage: (usage) => recordGenerationUsage(manager, config, usage) }), /No image data/);
+			assert.equal(entries.length, 1);
+			assert.equal(entries[0].type, "image-generation-usage");
+			assert.equal(entries[0].data.provider, "openai");
+			assert.equal(entries[0].data.model, "gpt-image-2.5-flare");
+			assert.equal(entries[0].data.usage.usageAvailable, withUsage);
+			assert.match(entries[0].data.usageEvent.id, /^image-generation:/);
+			assert.equal(entries[0].data.usageEvent.relation, "origin");
+		});
+	}
+	it("does not fabricate a billed usage record from an HTTP error", async (t) => {
+		let calls = 0;
+		t.mock.method(globalThis, "fetch", async () => Response.json({ error: "rejected" }, { status: 400 }));
+		await assert.rejects(generateWithSync({ genEnabled: "on", genProvider: "openai", genModelId: "gpt-image-2.5-flare",
+			outputDir: agentDir, providers: { openai: { baseUrl: "https://api.openai.com/v1" } } },
+		{ prompt: "test", onUsage: () => { calls++; } }), /Generation failed/);
+		assert.equal(calls, 0);
 	});
 });
 
