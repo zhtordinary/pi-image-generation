@@ -13,6 +13,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - **Reader Integration**:
   - Full seamless backward compatibility with Pi-Web Reader's `/api/image-gen` endpoint.
   - Honors `vision-proxy-config` and `image-generation-config` session entries.
+  - Generation switch precedence: session override > `multimodal-proxy.shared.json` > `multimodal-proxy.json` > off.
   - Supports project-scoped output directory overrides (`<cwd>/.pi/image-generation.json` / `<cwd>/.pi/multimodal-proxy.json`).
   - Reads providers from `~/.pi/agent/image-generation.json`.
 - **Pure & Lightweight**: Zero multimodal proxy overhead, zero prompt text pollution, zero image resize hints.

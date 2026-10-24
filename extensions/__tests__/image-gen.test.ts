@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -79,6 +79,45 @@ describe("resolveGenParams", () => {
 });
 
 describe("resolveEffectiveConfig", () => {
+	for (const [name, local, shared, session, expected] of [
+		["local on fallback", "on", undefined, undefined, "on"],
+		["local off fallback", "off", undefined, undefined, "off"],
+		["shared on without local flag", undefined, "on", undefined, "on"],
+		["shared off overrides local on", "on", "off", undefined, "off"],
+		["shared on overrides local off", "off", "on", undefined, "on"],
+		["invalid shared flag stays off", "on", null, undefined, "off"],
+		["session on overrides shared off", "off", "off", "on", "on"],
+		["session off overrides shared on", "on", "on", "off", "off"],
+	] as const) {
+		it(`switch precedence: ${name}`, async (t) => {
+			const localPath = join(agentDir, "multimodal-proxy.json");
+			const sharedPath = join(agentDir, "multimodal-proxy.shared.json");
+			t.after(async () => {
+				await Promise.all([localPath, sharedPath].map((path) => rm(path, { force: true })));
+			});
+			await writeFile(localPath, JSON.stringify({ genEnabled: local }));
+			await writeFile(sharedPath, JSON.stringify({ genEnabled: shared }));
+			for (const customType of ["vision-proxy-config", "image-generation-config", "image-gen-config"]) {
+				const entries = [{ type: "custom", customType, data: { genEnabled: session } }];
+				assert.equal(resolveEffectiveConfig(entries, agentDir).genEnabled, expected, customType);
+			}
+			if (session === undefined) {
+				assert.equal(resolveEffectiveConfig([], agentDir).genEnabled, expected, "fresh session");
+			}
+		});
+	}
+
+	it("keeps the local fallback when the shared file is malformed", async (t) => {
+		const localPath = join(agentDir, "multimodal-proxy.json");
+		const sharedPath = join(agentDir, "multimodal-proxy.shared.json");
+		t.after(async () => {
+			await Promise.all([localPath, sharedPath].map((path) => rm(path, { force: true })));
+		});
+		await writeFile(localPath, JSON.stringify({ genEnabled: "on" }));
+		await writeFile(sharedPath, "{invalid json");
+		assert.equal(resolveEffectiveConfig([], agentDir).genEnabled, "on");
+	});
+
 	it("respects session custom entry with legacy vision-proxy-config type", () => {
 		const entries = [
 			{

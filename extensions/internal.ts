@@ -216,7 +216,7 @@ function readJsonSafe<T = Record<string, unknown>>(path: string): T {
 /**
  * Load effective image generation configuration from:
  * 1. Global image-generation.json (~/.pi/agent/image-generation.json)
- * 2. Fallback global multimodal-proxy.json (~/.pi/agent/multimodal-proxy.json)
+ * 2. Global multimodal-proxy.json, with the shared file taking precedence for genEnabled
  * 3. Project-scoped override (<cwd>/.pi/image-generation.json or <cwd>/.pi/multimodal-proxy.json)
  * 4. Session custom entry ("vision-proxy-config" or "image-generation-config")
  */
@@ -227,6 +227,7 @@ export function resolveEffectiveConfig(
 	const agentDir = getAgentDir();
 	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
 	const globalLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.json"));
+	const sharedLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.shared.json"));
 
 	// Project overrides
 	const projectGenFile = readJsonSafe<GenConfigFile>(join(cwd, ".pi", "image-generation.json"));
@@ -284,11 +285,14 @@ export function resolveEffectiveConfig(
 		genBackend = genProvider === "apimart" ? "async-task" : "sync";
 	}
 
-	// Switch state (default off)
+	// Switch state: session > shared default > local default > off.
+	const defaultGenEnabled = sharedLegacyFile.genEnabled !== undefined
+		? sharedLegacyFile.genEnabled
+		: globalLegacyFile.genEnabled;
 	let genEnabled: "on" | "off" = "off";
 	if (sessionCfg.genEnabled === "on" || sessionCfg.genEnabled === "off") {
 		genEnabled = sessionCfg.genEnabled;
-	} else if (globalLegacyFile.genEnabled === "on") {
+	} else if (defaultGenEnabled === "on") {
 		genEnabled = "on";
 	}
 
