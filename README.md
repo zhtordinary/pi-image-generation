@@ -19,12 +19,16 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - **Generation References**: Attachments and explicit `@local-image` paths are available to `auto_current`, `all_current`, and `selected_current`; attachments come first, followed by paths in user-text order. Quote paths containing spaces as `@"Pictures/travel photo.png"`. Skill-body examples and bare paths are not auto-captured; explicit `image_urls` remains available. Selected local files are read only when `generate_image` runs and must be PNG/JPEG/WebP/GIF/BMP files up to 50 MB. Missing or invalid requested references fail instead of silently becoming text-to-image.
 - **Image-only Scope**: No vision proxy, automatic image analysis, compression, video/audio handling, or prompt/image rewriting. The tool instructions require a successful result with actual saved files before reporting completion.
 
+## 输出选项兼容
+
+`gpt-image-2` 正常支持生图。对未暴露背景/格式控制字段的后端，`background=auto/opaque`、默认或显式 PNG 及 PNG 的压缩值会自动省略，不会阻止生成或切换模型；显式透明背景、JPEG/WebP 等非默认要求若无法兑现，会报告具体选项，而不是静默忽略。APIMart 本地参考图统一先上传为 URL：GPT Image 2 最多 15 张，2.5 最多 16 张。
+
 ## GPT Image 2.5
 
 - `gpt-image-2.5-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare`：快速日常生成。两者支持生成与多图编辑。协议由服务商决定：APIMart 使用 `async-task`（上传参考图、提交任务、轮询、下载）；OpenAI 兼容 Images API 使用 `sync`。
 - `quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`。OpenAI 兼容同步 `size`：`auto` 或像素尺寸；两边为 16 的倍数、最长边 ≤3840、长短边比 ≤3、总像素 655360–8294400。超过 2560×1440 总像素的输出为实验性。APIMart 还支持 `3:4` 等比例与 `1k` / `2k` / `4k` 分辨率档。
-- 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；这些输出参数只向 2.5 请求开放。工具保持每次 1–4 张，不新增流式返回。
-- APIMart 2.5 的本地参考图通过 `/v1/uploads/images` 上传后使用返回的 HTTP(S) URL，每张不超过 20 MB、最多 16 张。服务商临时保存参考图 72 小时；插件只在实际调用生图工具时上传，上传失败不会继续提交生成任务。协议来源：[APIMart GPT Image 2.5](https://docs.apimart.ai/en/api-reference/images/gpt-image-2.5/generation)、[参考图上传](https://docs.apimart.ai/en/api-reference/uploads/images)。
+- 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；实际发送字段按后端能力处理，默认输出选项不会限制旧模型生图。工具保持每次 1–4 张，不新增流式返回。
+- APIMart 的本地参考图通过 `/v1/uploads/images` 上传后使用返回的 HTTP(S) URL，每张不超过 20 MB；GPT Image 2 最多 15 张、2.5 最多 16 张。服务商临时保存参考图 72 小时；插件只在实际调用生图工具时上传，上传失败不会继续提交生成任务。协议来源：[APIMart GPT Image 2.5](https://docs.apimart.ai/en/api-reference/images/gpt-image-2.5/generation)、[参考图上传](https://docs.apimart.ai/en/api-reference/uploads/images)。
 - 不向 2.5 发送 `response_format` 或 `input_fidelity`。返回 base64 图片按实际内容保存；旧兼容网关保留原有请求格式。
 - 官方 token 单价与参数来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。生图用量通过 `image-generation-usage` 会话记录进入 Reader 的共享计费链路；文本/图片 token 分开计价，价格由统一 `genai-prices` 提供。未返回可验证 usage 的服务商显示费用未知。
 

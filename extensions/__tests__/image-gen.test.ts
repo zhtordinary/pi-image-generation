@@ -114,6 +114,7 @@ describe("APIMart GPT Image 2.5 protocol", () => {
 		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2.5-flare",
 			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
 		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: Array(17).fill("https://fixture.invalid/ref.png") }), /16 reference/);
+		await assert.rejects(generateWithAsyncTask({ ...config, genModelId: "gpt-image-2" }, { prompt: "fixture", imageUrls: Array(16).fill("https://fixture.invalid/ref.png") }), /15 reference/);
 		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: ["data:text/plain;base64,c2VjcmV0"] }), /reference.*format/i);
 		assert.equal(fetch.mock.callCount(), 0);
 	});
@@ -314,6 +315,28 @@ describe("GPT Image 2.5 sync requests", () => {
 			});
 		}
 	}
+	it("omits harmless default output controls on older sync backends instead of blocking generation", async (t) => {
+		const outputDir = await mkdtemp(join(tmpdir(), "pi-legacy-output-"));
+		t.after(() => rm(outputDir, { recursive: true, force: true }));
+		const fetch = t.mock.method(globalThis, "fetch", async (_url, init) => {
+			const body = JSON.parse(init!.body as string);
+			assert.equal(body.model, "gpt-image-2-vip");
+			for (const field of ["background", "output_format", "output_compression"]) assert.equal(Object.hasOwn(body, field), false);
+			return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+		});
+		for (const background of [undefined, "auto", "opaque"] as const) {
+			for (const output_format of [undefined, "png"] as const) {
+				for (const output_compression of [0, 90]) {
+					const files = await generateWithSync({ genEnabled: "on", genProvider: "fixture", genModelId: "gpt-image-2-vip",
+						outputDir, providers: { fixture: { baseUrl: "https://fixture.invalid/v1" } },
+					}, { prompt: "legacy default output", background, output_format, output_compression });
+					assert.equal(files.length, 1);
+				}
+			}
+		}
+		assert.equal(fetch.mock.callCount(), 12);
+	});
+
 	it("rejects incompatible output options before calling the provider", async (t) => {
 		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
 		const config = { genEnabled: "on" as const, genProvider: "openai", genModelId: "gpt-image-2.5-flare",
@@ -324,7 +347,14 @@ describe("GPT Image 2.5 sync requests", () => {
 				await assert.rejects(generateWithSync(config, { prompt: "test", output_format, output_compression }), /output_compression/);
 			}
 		}
-		await assert.rejects(generateWithSync({ ...config, genModelId: "gpt-image-2-vip" }, { prompt: "test", background: "opaque" }), /only for GPT Image 2.5/);
+		const legacy = { ...config, genModelId: "gpt-image-2-vip" };
+		await assert.rejects(generateWithSync(legacy, { prompt: "test", background: "transparent" }), /Output options|does not expose/);
+		for (const output_format of ["jpeg", "webp"] as const) {
+			await assert.rejects(generateWithSync(legacy, { prompt: "test", output_format }), /Output options|does not expose/);
+		}
+		for (const output_compression of [-1, 101, 1.5]) {
+			await assert.rejects(generateWithSync(legacy, { prompt: "test", background: "opaque", output_format: "png", output_compression }), /output_compression/);
+		}
 		assert.equal(fetch.mock.callCount(), 0);
 	});
 });

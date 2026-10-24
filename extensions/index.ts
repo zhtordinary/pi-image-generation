@@ -131,12 +131,12 @@ export default function activate(pi: any) {
 			], { description: "Optional quality preference; xhigh/max require GPT Image 2.5. The runtime normalizes it against the active backend/model." })),
 			background: Type.Optional(Type.Union([
 				Type.Literal("auto"), Type.Literal("opaque"), Type.Literal("transparent"),
-			], { description: "GPT Image 2.5 only. Transparent backgrounds require png or webp output." })),
+			], { description: "Background control when supported. auto/opaque defaults are omitted for backends without this field; transparency requires a supporting backend and PNG/WebP." })),
 			output_format: Type.Optional(Type.Union([
 				Type.Literal("png"), Type.Literal("jpeg"), Type.Literal("webp"),
-			], { description: "GPT Image 2.5 output format; defaults to png." })),
+			], { description: "Output format when supported; defaults to PNG. Default PNG is compatible with gpt-image-2 and is omitted if the backend does not expose this control." })),
 			output_compression: Type.Optional(Type.Integer({ minimum: 0, maximum: 100,
-				description: "GPT Image 2.5 JPEG/WebP compression quality (integer 0–100); ignored for PNG/default PNG.",
+				description: "JPEG/WebP compression quality when supported (integer 0–100); ignored for PNG/default PNG. Default output controls never require switching to GPT Image 2.5.",
 			})),
 			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1 })),
 			image_urls: Type.Optional(Type.Array(Type.String({

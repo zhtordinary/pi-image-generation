@@ -512,6 +512,21 @@ export function recordGenerationUsage(
 // ── Backend Execution ──────────────────────────────────────────────────────
 
 function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): Record<string, string | number> {
+	if (opts.output_compression !== undefined && (
+		!Number.isInteger(opts.output_compression) || opts.output_compression < 0 || opts.output_compression > 100
+	)) {
+		throw new Error("output_compression must be an integer from 0 to 100.");
+	}
+	if (opts.background === "transparent" && opts.output_format === "jpeg") {
+		throw new Error("Transparent backgrounds require png or webp output.");
+	}
+	if (!isGptImage25(modelId)) {
+		const unsupported = opts.background === "transparent" ? "transparent background"
+			: opts.output_format && opts.output_format !== "png" ? `output_format=${opts.output_format}` : undefined;
+		if (unsupported) throw new Error(`The configured backend for ${modelId} does not expose ${unsupported}. Use its default PNG/opaque output or a compatible backend.`);
+		// Default PNG/opaque output does not require backend-specific control fields.
+		return {};
+	}
 	const outputOptions: Record<string, string | number> = {};
 	if (opts.background !== undefined) outputOptions.background = opts.background;
 	if (opts.output_format !== undefined) outputOptions.output_format = opts.output_format;
@@ -519,18 +534,6 @@ function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): 
 	if (opts.output_compression !== undefined && (opts.output_format === "jpeg" || opts.output_format === "webp")) {
 		outputOptions.output_compression = opts.output_compression;
 	}
-	if (Object.keys(outputOptions).length > 0 && !isGptImage25(modelId)) {
-		throw new Error("Output options are supported only for GPT Image 2.5.");
-	}
-	if (opts.background === "transparent" && opts.output_format === "jpeg") {
-		throw new Error("Transparent backgrounds require png or webp output.");
-	}
-	if (opts.output_compression !== undefined && (
-		!Number.isInteger(opts.output_compression) || opts.output_compression < 0 || opts.output_compression > 100
-	)) {
-		throw new Error("output_compression must be an integer from 0 to 100.");
-	}
-
 	return outputOptions;
 }
 
@@ -571,35 +574,32 @@ export async function generateWithAsyncTask(
 	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
 	if (opts.imageUrls?.length) {
-		if (!isGptImage25(config.genModelId!)) {
-			payload.image_urls = opts.imageUrls;
-		} else {
-			if (opts.imageUrls.length > 16) throw new Error("APIMart GPT Image 2.5 accepts at most 16 reference images.");
-			const references: string[] = [];
-			for (const [index, ref] of opts.imageUrls.entries()) {
-				if (/^https?:\/\//i.test(ref)) { references.push(ref); continue; }
-				const { bytes, mimeType } = dataUriToBytes(ref);
-				if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) {
-					throw new Error("APIMart reference upload format must be PNG, JPEG, WebP, or GIF.");
-				}
-				if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
-					throw new Error("APIMart reference upload must be non-empty and at most 20 MB.");
-				}
-				const form = new FormData();
-				form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
-				const upload = await fetch(new URL("uploads/images", baseUrl), {
-					method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
-				});
-				const text = await upload.text();
-				let json: any = {};
-				try { json = text ? JSON.parse(text) : {}; } catch {}
-				if (!upload.ok) throw new Error(`APIMart reference upload failed (${upload.status}): ${text.slice(0, 300)}`);
-				const url = json.url ?? json.data?.url;
-				if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
-				references.push(url);
+		const maxReferences = isGptImage25(config.genModelId!) ? 16 : 15;
+		if (opts.imageUrls.length > maxReferences) throw new Error(`APIMart ${config.genModelId} accepts at most ${maxReferences} reference images.`);
+		const references: string[] = [];
+		for (const [index, ref] of opts.imageUrls.entries()) {
+			if (/^https?:\/\//i.test(ref)) { references.push(ref); continue; }
+			const { bytes, mimeType } = dataUriToBytes(ref);
+			if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) {
+				throw new Error("APIMart reference upload format must be PNG, JPEG, WebP, or GIF.");
 			}
-			payload.image_urls = references;
+			if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
+				throw new Error("APIMart reference upload must be non-empty and at most 20 MB.");
+			}
+			const form = new FormData();
+			form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
+			const upload = await fetch(new URL("uploads/images", baseUrl), {
+				method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
+			});
+			const text = await upload.text();
+			let json: any = {};
+			try { json = text ? JSON.parse(text) : {}; } catch {}
+			if (!upload.ok) throw new Error(`APIMart reference upload failed (${upload.status}): ${text.slice(0, 300)}`);
+			const url = json.url ?? json.data?.url;
+			if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
+			references.push(url);
 		}
+		payload.image_urls = references;
 	}
 
 	const submitRes = await fetch(`${baseUrl}images/generations`, {

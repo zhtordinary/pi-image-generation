@@ -123,7 +123,7 @@ describe("generation-only tool routing", () => {
 		}
 	});
 
-	for (const model of ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]) {
+	for (const model of ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]) {
 		it(`uses APIMart upload -> JSON task -> poll -> download for ${model}`, async (t) => {
 			const projectDir = join(root, ".pi"); await mkdir(projectDir, { recursive: true });
 			const projectConfig = join(projectDir, "image-generation.json");
@@ -145,8 +145,12 @@ describe("generation-only tool routing", () => {
 					assert.equal(String(url), "https://fixture.invalid/v1/images/generations");
 					const body = JSON.parse(init!.body as string);
 					assert.equal(body.model, model); assert.equal(body.size, "3:4"); assert.equal(body.resolution, "2k");
-					assert.equal(body.quality, "high"); assert.equal(body.output_format, "png");
-					assert.equal(body.background, "opaque"); assert.equal(Object.hasOwn(body, "output_compression"), false);
+					if (model === "gpt-image-2") {
+						for (const field of ["background", "output_format", "output_compression"]) assert.equal(Object.hasOwn(body, field), false);
+					} else {
+						assert.equal(body.quality, "high"); assert.equal(body.output_format, "png");
+						assert.equal(body.background, "opaque"); assert.equal(Object.hasOwn(body, "output_compression"), false);
+					}
 					assert.deepEqual(body.image_urls, ["https://fixture.invalid/uploaded.jpg"]);
 					return Response.json({ data: [{ task_id: "fixture-task" }] });
 				}
