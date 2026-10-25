@@ -100,7 +100,47 @@ describe("generation-only tool routing", () => {
 		assert.equal(result, undefined);
 		assert.deepEqual(event, original);
 		assert.equal(fetch.mock.callCount(), 0);
-		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "message_end"]);
+		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "before_provider_request", "message_end"]);
+	});
+
+	it("binds Responses auto tool choice to the declared functions without changing model or user input", async () => {
+		const h = harness(); const hook = h.hooks.get("before_provider_request");
+		assert.equal(typeof hook, "function");
+		const payload = { model: "gpt-6.1-sol", input: [{ role: "user", content: "Create the requested photo artwork." }],
+			tools: [{ type: "function", name: "read", parameters: { type: "object" } },
+				{ type: "function", name: "generate_image", parameters: { type: "object" } }], stream: true };
+		const original = structuredClone(payload);
+		const runner = new ExtensionRunner([{ path: "fixture", handlers: new Map([...h.hooks].map(([name, handler]) => [name, [handler]])) }],
+			createExtensionRuntime(), root, h.ctx.sessionManager, {});
+		runner.bindCore({}, { getModel: () => ({ api: "openai-responses" }) });
+		for (const tool_choice of [undefined, "auto"]) {
+			const request = { ...payload, ...(tool_choice ? { tool_choice } : {}) };
+			const result = await hook({ payload: request }, { ...h.ctx, model: { api: "openai-responses" } });
+			assert.deepEqual(result.tool_choice, { type: "allowed_tools", mode: "auto", tools: [
+				{ type: "function", name: "read" }, { type: "function", name: "generate_image" },
+			] });
+			assert.equal(result.input, request.input); assert.equal(result.tools, request.tools);
+			assert.equal(result.model, request.model); assert.equal(result.stream, request.stream);
+			assert.deepEqual(await runner.emitBeforeProviderRequest(request), result);
+		}
+		assert.deepEqual(payload, original);
+	});
+
+	it("preserves explicit tool policies, other APIs, mixed tool loadouts and requests without this generation tool", async () => {
+		const h = harness(); const hook = h.hooks.get("before_provider_request");
+		assert.equal(typeof hook, "function");
+		const base = { model: "gpt-6.1-sol", tools: [{ type: "function", name: "generate_image" }] };
+		const ctx = { ...h.ctx, model: { api: "openai-responses" } };
+		for (const tool_choice of ["none", "required", { type: "function", name: "read" }, { type: "allowed_tools", mode: "auto", tools: [] }]) {
+			assert.equal(await hook({ payload: { ...base, tool_choice } }, ctx), undefined);
+		}
+		for (const tools of [[], [{ type: "function", name: "read" }], [...base.tools, { type: "image_generation" }],
+			[...base.tools, { type: "custom", name: "codemode" }], [...base.tools, null], [...base.tools, { type: "function" }]]) {
+			assert.equal(await hook({ payload: { ...base, tools } }, ctx), undefined);
+		}
+		for (const payload of [null, [], true, 1, "invalid", { tools: null }]) assert.equal(await hook({ payload }, ctx), undefined);
+		assert.equal(await hook({ payload: base }, { ...h.ctx, model: { api: "google-generative-ai" } }), undefined);
+		assert.equal(await hook({ payload: base }, h.ctx), undefined);
 	});
 
 	it("returns the saved image bytes and exact image Markdown as the successful delivery", async (t) => {

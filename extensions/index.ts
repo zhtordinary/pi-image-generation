@@ -54,6 +54,21 @@ export default function activate(pi: any) {
 		}
 	});
 
+	// Bind auto tool choice to the declared function loadout, not provider defaults.
+	pi.on("before_provider_request", (event: any, ctx: ExtensionContext) => {
+		if (ctx.model?.api !== "openai-responses") return;
+		const payload = event.payload;
+		if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+		if (payload.tool_choice !== undefined && payload.tool_choice !== "auto") return;
+		const tools = payload.tools;
+		if (!Array.isArray(tools) || !tools.some((tool) => tool?.type === "function" && tool.name === "generate_image")) return;
+		if (!tools.every((tool) => tool?.type === "function" && typeof tool.name === "string" && tool.name.length > 0)) return;
+		return {
+			...payload,
+			tool_choice: { type: "allowed_tools", mode: "auto", tools: tools.map((tool) => ({ type: "function", name: tool.name })) },
+		};
+	});
+
 	// Keep saved images visible even when the model replies with a plain file link.
 	pi.on("message_end", async (event: any, ctx: ExtensionContext) => {
 		if (event.message?.role !== "assistant" || event.message.stopReason === "toolUse") return;
