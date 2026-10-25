@@ -50,4 +50,4 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照；既有进程在明确授权的重载前仍使用原加载版本。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `inline-responses-1`。

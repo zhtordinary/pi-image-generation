@@ -91,6 +91,14 @@ describe("generation-only tool routing", () => {
 		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
 	});
 
+	it("records loaded runtime capabilities outside model context before any image request", async () => {
+		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
+		await start({}, h.ctx);
+		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
+			version: 1, revision: "inline-responses-1", inlineImageDelivery: true, declaredToolChoiceAuto: true,
+		} }]);
+	});
+
 	it("captures references without analysis, file loading, network calls, or prompt/image rewriting", async (t) => {
 		const h = harness();
 		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
@@ -100,7 +108,7 @@ describe("generation-only tool routing", () => {
 		assert.equal(result, undefined);
 		assert.deepEqual(event, original);
 		assert.equal(fetch.mock.callCount(), 0);
-		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "before_provider_request", "message_end"]);
+		assert.deepEqual([...h.hooks.keys()], ["session_start", "before_agent_start", "before_provider_request", "message_end"]);
 	});
 
 	it("binds Responses auto tool choice to the declared functions without changing model or user input", async () => {

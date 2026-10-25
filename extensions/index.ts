@@ -19,6 +19,8 @@ import {
 	type GenerationReference,
 } from "./internal.ts";
 
+const RUNTIME_REVISION = "inline-responses-1";
+
 interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
 	recentTurnReferences: GenerationReference[];
@@ -41,6 +43,12 @@ export default function activate(pi: any) {
 		}
 		return state;
 	}
+
+	pi.on("session_start", () => {
+		pi.appendEntry("image-generation-runtime", {
+			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true,
+		});
+	});
 
 	// Keep generation references local; files are loaded only by generate_image.
 	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
@@ -345,6 +353,7 @@ export default function activate(pi: any) {
 			}
 
 			const summary = [
+				`Runtime: ${RUNTIME_REVISION}`,
 				`Status: ${config.genEnabled.toUpperCase()}`,
 				`Provider: ${config.genProvider ?? "none"}`,
 				`Model: ${config.genModelId ?? "none"}`,
