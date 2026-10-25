@@ -540,12 +540,12 @@ export function normalizeImageGenerationUsage(value: unknown): ImageGenerationUs
 }
 
 export function recordGenerationUsage(
-	manager: { appendCustomEntry: (type: string, data: unknown) => unknown },
+	appendEntry: (type: string, data: unknown) => unknown,
 	config: EffectiveGenConfig,
 	usage: ImageGenerationUsage,
 ): void {
 	// One custom event owns image billing; do not also return it as native tool usage.
-	manager.appendCustomEntry("image-generation-usage", {
+	appendEntry("image-generation-usage", {
 		version: 1, provider: config.genProvider, model: config.genModelId, usage,
 		usageEvent: { version: 1, id: `image-generation:${randomUUID()}`, relation: "origin" },
 	});

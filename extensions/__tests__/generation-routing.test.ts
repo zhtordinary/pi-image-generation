@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
@@ -20,6 +21,10 @@ const resolver = registerHooks({
 	},
 });
 const { default: activate } = await import("../index.ts").finally(() => resolver.deregister());
+const sdkPath = [join(homedir(), ".local/share/pi-web-reader/current"), join(homedir(), ".pi/agent/npm")]
+	.map((root) => join(root, "node_modules/@earendil-works/pi-coding-agent/dist/index.js")).find(existsSync);
+assert.ok(sdkPath, "Pi SDK is required for native lifecycle regression tests");
+const { ExtensionRunner, createExtensionRuntime } = await import(pathToFileURL(sdkPath).href);
 const root = await mkdtemp(join(tmpdir(), "pi-generation-routing-"));
 const agentDir = join(root, "agent");
 await mkdir(agentDir);
@@ -47,16 +52,18 @@ function harness() {
 	const hooks = new Map<string, any>();
 	const tools: any[] = [];
 	const commands: string[] = [];
+	const entries: any[] = [];
 	activate({
+		appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
 		on: (name: string, handler: any) => hooks.set(name, handler),
 		registerTool: (tool: any) => tools.push(tool),
 		registerCommand: (name: string) => commands.push(name),
 	});
 	const ctx = {
 		cwd: root, signal: new AbortController().signal,
-		sessionManager: { getEntries: () => [], appendCustomEntry: () => undefined },
+		sessionManager: { getEntries: () => [] },
 	};
-	return { hooks, tools, commands, ctx, tool: tools[0] };
+	return { hooks, tools, commands, entries, ctx, tool: tools[0] };
 }
 
 function mockProvider(t: any) {
@@ -93,7 +100,57 @@ describe("generation-only tool routing", () => {
 		assert.equal(result, undefined);
 		assert.deepEqual(event, original);
 		assert.equal(fetch.mock.callCount(), 0);
-		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "message"]);
+		assert.deepEqual([...h.hooks.keys()], ["before_agent_start", "message_end"]);
+	});
+
+	it("returns the saved image bytes and exact image Markdown as the successful delivery", async (t) => {
+		const h = harness(); mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		const result = await generate(h);
+		assertSuccess(result);
+		assert.deepEqual(result.content.map((block: any) => block.type), ["text", "image"]);
+		assert.deepEqual(result.content[1], { type: "image", mimeType: "image/png", data: png.toString("base64") });
+		assert.equal(result.details.inlineImageCount, 1);
+		assert.equal(result.details.model, "gpt-image-2.5-flare");
+		assert.equal(result.details.files.length, 1);
+		assert.equal(h.entries.length, 1);
+		assert.equal(h.entries[0].customType, "image-generation-usage");
+		assert.ok(result.content[0].text.includes(`](${result.details.files[0]})`));
+		assert.match(result.content[0].text, /exact.*Markdown image link/i);
+	});
+
+	it("backfills images through the real SDK message_end dispatcher, not a made-up event", async (t) => {
+		const h = harness(); mockProvider(t);
+		const runner = new ExtensionRunner([{ path: "fixture", handlers: new Map([...h.hooks].map(([name, handler]) => [name, [handler]])) }],
+			createExtensionRuntime(), root, h.ctx.sessionManager, {});
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		const generated = await generate(h);
+		assert.equal(await runner.emitMessageEnd({ type: "message_end", message: { role: "toolResult", content: [] } }), undefined);
+		assert.equal(await runner.emitMessageEnd({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [] } }), undefined);
+		const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A plain download link is not an image." }] };
+		const original = structuredClone(message);
+		const updated = await runner.emitMessageEnd({ type: "message_end", message });
+		assert.deepEqual(message, original);
+		assert.ok(updated, "SDK must dispatch the registered message_end transformer");
+		assert.deepEqual(updated.content.map((block: any) => block.type), ["text", "text"]);
+		assert.ok(updated.content[1].text.includes(`](${generated.details.files[0]})`));
+		assert.match(updated.content[1].text, /!\[/);
+		assert.equal(await runner.emitMessageEnd({ type: "message_end", message }), undefined);
+	});
+
+	it("keeps pending previews session-local, avoids duplicate images, and clears them on the next user turn", async (t) => {
+		const h = harness(); mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}` }, h.ctx);
+		const result = await generate(h);
+		const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `![Different caption](${result.details.files[0]})` }] };
+		const hook = h.hooks.get("message_end"); assert.equal(typeof hook, "function");
+		const other = { ...h.ctx, sessionManager: { getEntries: () => [], appendCustomEntry: () => undefined } };
+		assert.equal(await hook({ message }, other), undefined);
+		assert.equal(await hook({ message }, h.ctx), undefined);
+		assert.equal(message.content[0].text.match(/!\[/g)?.length, 1);
+		await generate(h);
+		await h.hooks.get("before_agent_start")({ prompt: "Only discuss the result." }, h.ctx);
+		assert.equal(await hook({ message: { role: "assistant", stopReason: "stop", content: [] } }, h.ctx), undefined);
 	});
 
 	it("passes an @CJK path from a drawing Skill request to the configured editing backend", async (t) => {

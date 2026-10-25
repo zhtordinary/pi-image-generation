@@ -23,8 +23,7 @@ interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
 	recentTurnReferences: GenerationReference[];
 	genCallCount: number;
-	pendingGeneratedImageLinks?: string[];
-	pendingGeneratedImages?: Array<{ type: "image"; data: string; mimeType: string }>;
+	pendingGeneratedFiles?: string[];
 }
 
 export default function activate(pi: any) {
@@ -47,8 +46,7 @@ export default function activate(pi: any) {
 	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
 		const state = getSessionState(ctx);
 		state.genCallCount = 0;
-		state.pendingGeneratedImageLinks = undefined;
-		state.pendingGeneratedImages = undefined;
+		state.pendingGeneratedFiles = undefined;
 
 		state.currentTurnReferences = collectGenerationReferences(event.prompt ?? "", event.images ?? []);
 		if (state.currentTurnReferences.length > 0) {
@@ -56,22 +54,26 @@ export default function activate(pi: any) {
 		}
 	});
 
-	// Append inline image blocks to the assistant's message when images were generated
-	pi.on("message", async (event: any, ctx: ExtensionContext) => {
-		if (event.message?.role !== "assistant") return;
+	// Keep saved images visible even when the model replies with a plain file link.
+	pi.on("message_end", async (event: any, ctx: ExtensionContext) => {
+		if (event.message?.role !== "assistant" || event.message.stopReason === "toolUse") return;
 		const state = getSessionState(ctx);
-		const pendingImages = state.pendingGeneratedImages;
-		if (!pendingImages || pendingImages.length === 0) return;
+		const files = state.pendingGeneratedFiles;
+		if (!files?.length) return;
 
-		state.pendingGeneratedImages = undefined;
+		state.pendingGeneratedFiles = undefined;
 		const currentContent = Array.isArray(event.message.content)
 			? event.message.content
 			: [{ type: "text", text: String(event.message.content ?? "") }];
-
+		const text = currentContent.filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n");
+		const shownPaths = new Set([...text.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)]
+			.map((match) => match[1].trim().replace(/^<|>$/g, "")));
+		const missing = files.filter((file) => !shownPaths.has(file));
+		if (missing.length === 0) return;
 		return {
 			message: {
 				...event.message,
-				content: [...currentContent, ...pendingImages],
+				content: [...currentContent, { type: "text", text: `\n\n${missing.map((file) => `![${basename(file)}](${file})`).join("\n")}` }],
 			},
 		};
 	});
@@ -96,7 +98,7 @@ export default function activate(pi: any) {
 			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
-			"Report generation as complete only after a successful tool result with saved image files. Keep the actual returned file links. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
+			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
 		parameters: Type.Object({
 			prompt: Type.String({ description: "What to draw or how to edit" }),
@@ -218,7 +220,7 @@ export default function activate(pi: any) {
 						"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
 				}
 
-				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(extCtx.sessionManager, config, usage);
+				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(pi.appendEntry, config, usage);
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					files = await generateWithAsyncTask(
@@ -260,14 +262,14 @@ export default function activate(pi: any) {
 				if (files.length === 0) throw new Error("No generated image files were saved.");
 				const inlineImages = await Promise.all(files.map((file) => readGeneratedImageContent(file)));
 				const lines = files.map((p) => `![${basename(p)}](${p})`);
-				state.pendingGeneratedImageLinks = lines;
-				state.pendingGeneratedImages = inlineImages;
+				state.pendingGeneratedFiles = files;
 
 				return {
 					content: [{
 						type: "text" as const,
-						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}`,
-					}],
+						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`,
+					}, ...inlineImages],
+					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length },
 				};
 			} catch (err) {
 				return {
@@ -299,7 +301,7 @@ export default function activate(pi: any) {
 
 			cmdCtx.ui.notify(`Generating image via ${config.genProvider}/${config.genModelId}...`, "info");
 			try {
-				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(cmdCtx.sessionManager, config, usage);
+				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(pi.appendEntry, config, usage);
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					files = await generateWithAsyncTask(config, { prompt, onUsage }, cmdCtx.signal);
@@ -322,7 +324,7 @@ export default function activate(pi: any) {
 			const config = resolveEffectiveConfig(entries, cmdCtx.cwd);
 
 			if (sub === "on" || sub === "off") {
-				cmdCtx.sessionManager.appendCustomEntry("image-generation-config", { genEnabled: sub });
+				pi.appendEntry("image-generation-config", { genEnabled: sub });
 				cmdCtx.ui.notify(`Image generation turned ${sub.toUpperCase()} for this session.`, "info");
 				return;
 			}

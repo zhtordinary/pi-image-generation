@@ -375,11 +375,11 @@ describe("image usage persistence", () => {
 	for (const withUsage of [true, false]) {
 		it(`persists one auditable record before image postprocessing fails (usage=${withUsage})`, async (t) => {
 			const entries: any[] = [];
-			const manager = { appendCustomEntry: (type: string, data: unknown) => entries.push({ type, data }) };
+			const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
 			const config = { genEnabled: "on" as const, genProvider: "openai", genModelId: "gpt-image-2.5-flare",
 				outputDir: agentDir, providers: { openai: { baseUrl: "https://api.openai.com/v1" } } };
 			t.mock.method(globalThis, "fetch", async () => Response.json({ data: [], ...(withUsage ? { usage: rawUsage } : {}) }));
-			await assert.rejects(generateWithSync(config, { prompt: "test", onUsage: (usage) => recordGenerationUsage(manager, config, usage) }), /No image data/);
+			await assert.rejects(generateWithSync(config, { prompt: "test", onUsage: (usage) => recordGenerationUsage(appendEntry, config, usage) }), /No image data/);
 			assert.equal(entries.length, 1);
 			assert.equal(entries[0].type, "image-generation-usage");
 			assert.equal(entries[0].data.provider, "openai");

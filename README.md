@@ -17,6 +17,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
   - Supports project-scoped output directory overrides (`<cwd>/.pi/image-generation.json` / `<cwd>/.pi/multimodal-proxy.json`).
   - Reads providers from `~/.pi/agent/image-generation.json`.
 - **Generation References**: Attachments and explicit `@local-image` paths are available to `auto_current`, `all_current`, and `selected_current`; attachments come first, followed by paths in user-text order. Quote paths containing spaces as `@"Pictures/travel photo.png"`. Skill-body examples and bare paths are not auto-captured; explicit `image_urls` remains available. Selected local files are read only when `generate_image` runs and must be PNG/JPEG/WebP/GIF/BMP files up to 50 MB. Missing or invalid requested references fail instead of silently becoming text-to-image.
+- **Inline Image Delivery**: Successful tool results include saved-image Markdown, the actual image blocks, and file/model metadata. The SDK `message_end` transformer ensures the final assistant reply contains any missing image Markdown, preserving the assistant content contract, skipping intermediate tool calls, avoiding duplicate image destinations, and isolating pending files by session and user turn.
 - **Image-only Scope**: No vision proxy, automatic image analysis, compression, video/audio handling, or prompt/image rewriting. The tool instructions require a successful result with actual saved files before reporting completion.
 
 ## 本机生图代理
