@@ -20,6 +20,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - **Declared-tool Routing**: OpenAI Responses requests with an all-function loadout containing `generate_image` bind automatic tool choice to those exact declared functions. The model may still reply directly or choose any declared function; no user/system prompt or model selection is changed. Explicit caller-owned tool policies, other APIs, and declared mixed native/custom loadouts are preserved. The generation switch is enforced by the tool, including when generation is off.
 - **Inline Image Delivery**: Successful tool results include saved-image Markdown, the actual image blocks, and file/model metadata. The SDK `message_end` transformer ensures the final assistant reply contains any missing image Markdown, preserving the assistant content contract, skipping intermediate tool calls, avoiding duplicate image destinations, and isolating pending files by session and user turn.
 - **Readable Output Names**: Output labels preserve Chinese and other Unicode text, unsafe separators become hyphens, and the runtime appends a local `YYYY-MM-DD_HH-mm-ss` timestamp. If two files share the same timestamp, a `-2`, `-3`, … suffix prevents overwriting. Example: `圣家堂-旅行地图叠加_2026-10-26_12-34-56.png`. When no label is supplied, the fallback is `generated-image` or `edited-image`.
+- **Stage-aware Failures**: Reference upload, task submission, task polling, result download, image saving, and usage-ledger persistence are isolated. Local transport exceptions retain their stage, endpoint host, error type, and cause message without exposing credentials; ledger write failures cannot mask a successful image response.
 - **Image-only Scope**: No vision proxy, automatic image analysis, compression, video/audio handling, or prompt/image rewriting. The tool instructions require a successful result with actual saved files before reporting completion.
 
 ## 本机生图代理
@@ -59,4 +60,4 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `readable-filenames-1`。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `stage-errors-1`。

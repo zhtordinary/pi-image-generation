@@ -118,6 +118,14 @@ describe("APIMart GPT Image 2.5 protocol", () => {
 		}
 	});
 
+	it("reports a stage when a local stack overflow occurs during reference upload", async (t) => {
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2.5-flare",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		t.mock.method(globalThis, "fetch", async () => { throw new RangeError("Maximum call stack size exceeded"); });
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: ["data:image/png;base64,iVBORw0KGgo="] }),
+			/APIMart reference upload failed.*RangeError: Maximum call stack size exceeded/);
+	});
+
 	it("does not submit a paid task when reference upload fails or omits its URL", async (t) => {
 		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2.5-flare",
 			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
@@ -306,6 +314,17 @@ describe("GPT Image 2.5 sync requests", () => {
 			});
 		}
 	}
+	it("does not let usage-ledger errors mask a successful image response", async (t) => {
+		const outputDir = await mkdtemp(join(tmpdir(), "pi-usage-ledger-error-"));
+		t.after(() => rm(outputDir, { recursive: true, force: true }));
+		t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ b64_json: png.toString("base64") }] }));
+		const files = await generateWithSync({ genEnabled: "on", genProvider: "fixture", genModelId: "gpt-image-2.5-flare",
+			outputDir, providers: { fixture: { baseUrl: "https://fixture.invalid/v1" } } },
+			{ prompt: "ledger failure must not hide image", onUsage: () => { throw new RangeError("Maximum call stack size exceeded"); } });
+		assert.equal(files.length, 1);
+		assert.deepEqual(await readFile(files[0]), png);
+	});
+
 	for (const edit of [false, true]) {
 		for (const output_format of [undefined, "png"] as const) {
 			it(`omits PNG-only compression (${edit ? "edit" : "generation"}, format=${output_format ?? "default"})`, async (t) => {

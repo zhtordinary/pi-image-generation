@@ -95,7 +95,7 @@ describe("generation-only tool routing", () => {
 		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
 		await start({}, h.ctx);
 		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
-			version: 1, revision: "readable-filenames-1", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true,
+			version: 1, revision: "stage-errors-1", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
 		} }]);
 	});
 

@@ -12,6 +12,7 @@ import {
 	readGeneratedImageContent,
 	recordGenerationUsage,
 	generationUsageRecorder,
+	generationErrorMessage,
 	reconcileGenerationReceipt,
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
@@ -22,7 +23,7 @@ import {
 
 import { latestGenerationReceipts } from "./billing.ts";
 
-const RUNTIME_REVISION = "readable-filenames-1";
+const RUNTIME_REVISION = "stage-errors-1";
 
 interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
@@ -104,7 +105,7 @@ export default function activate(pi: any) {
 			scheduleBilling(ctx);
 		}
 		pi.appendEntry("image-generation-runtime", {
-			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true,
+			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
 		});
 	});
 	pi.on("session_before_switch", stopBilling);
@@ -356,15 +357,15 @@ export default function activate(pi: any) {
 						type: "text" as const,
 						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`,
 					}, ...inlineImages],
-					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, imageGeneration: [...recorder.receipts.values()] },
+					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 				};
 			} catch (err) {
 				return {
 					isError: true,
-					details: { imageGeneration: [...recorder.receipts.values()] },
+					details: { imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 					content: [{
 						type: "text" as const,
-						text: `Error during image generation: ${err instanceof Error ? err.message : String(err)}`,
+						text: `Error during image generation: ${generationErrorMessage(err)}`,
 					}],
 				};
 			} finally { scheduleBilling(extCtx); }
@@ -399,7 +400,7 @@ export default function activate(pi: any) {
 				}
 				cmdCtx.ui.notify(`Image saved: ${files.join(", ")}`, "info");
 			} catch (err) {
-				cmdCtx.ui.notify(`Generation failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+				cmdCtx.ui.notify(`Generation failed: ${generationErrorMessage(err)}`, "error");
 			} finally { scheduleBilling(cmdCtx); }
 		},
 	});

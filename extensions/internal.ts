@@ -10,23 +10,62 @@ import { apimartTaskBilling, billingRequestId, generationBillingProvider, queryL
 const dependencyRequire = createRequire(join(getAgentDir(), "npm", "package.json"));
 const proxyAgents = new Map<string, unknown>();
 
+export function generationErrorMessage(error: unknown): string {
+	if (error instanceof Error) return `${error.name}: ${error.message || "unknown error"}`;
+	if (typeof error === "string") return error;
+	try {
+		const text = JSON.stringify(error);
+		return typeof text === "string" ? text.slice(0, 500) : "unknown error";
+	} catch {
+		return "unknown error";
+	}
+}
+
+export class GenerationStageError extends Error {
+	readonly stage: string;
+	readonly endpoint: string;
+
+	constructor(stage: string, endpoint: string, error: unknown) {
+		super(`${stage} failed${endpoint ? ` (${endpoint})` : ""}: ${generationErrorMessage(error)}`);
+		this.name = "GenerationStageError";
+		this.stage = stage;
+		this.endpoint = endpoint;
+	}
+}
+
+function generationEndpoint(input: string | URL): string {
+	try { return new URL(String(input)).host; } catch { return "local client"; }
+}
+
+function wrapGenerationStage(stage: string, input: string | URL, error: unknown): GenerationStageError {
+	return error instanceof GenerationStageError ? error : new GenerationStageError(stage, generationEndpoint(input), error);
+}
+
+function notifyUsage(
+	onUsage: ((usage: ImageGenerationUsage, billing?: ImageGenerationBilling) => void) | undefined,
+	usage: ImageGenerationUsage,
+	billing?: ImageGenerationBilling,
+): void {
+	try { onUsage?.(usage, billing); } catch { /* Ledger failures must not mask generation errors or saved images. */ }
+}
+
 async function fetchGeneration(input: string | URL, init: RequestInit, phase: string, proxyUrl?: string): Promise<Response> {
 	const request: RequestInit & { dispatcher?: unknown } = { ...init };
-	if (proxyUrl) {
-		if (!proxyAgents.has(proxyUrl)) {
-			const { ProxyAgent } = dependencyRequire("undici");
-			proxyAgents.set(proxyUrl, new ProxyAgent(proxyUrl));
-		}
-		request.dispatcher = proxyAgents.get(proxyUrl);
-	}
 	try {
+		if (proxyUrl) {
+			if (!proxyAgents.has(proxyUrl)) {
+				const { ProxyAgent } = dependencyRequire("undici");
+				proxyAgents.set(proxyUrl, new ProxyAgent(proxyUrl));
+			}
+			request.dispatcher = proxyAgents.get(proxyUrl);
+		}
 		return await fetch(input, request);
 	} catch (error) {
 		if (init.signal?.aborted) throw error;
 		const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
 		const detail = typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : "network error";
 		const advice = proxyUrl ? "Check the image-generation proxy." : "Check connectivity or set proxyUrl in image-generation.local.json.";
-		throw new Error(`Image ${phase} request failed (${detail}). ${advice}`, { cause: error });
+		throw new Error(`Image ${phase} request failed (${detail}). ${advice} Cause: ${generationErrorMessage(error)}`);
 	}
 }
 
@@ -583,26 +622,34 @@ export function recordGenerationUsage(
 	usage: ImageGenerationUsage,
 	billing?: ImageGenerationBilling,
 	id = "image-generation:" + randomUUID(),
-): void {
+): string | undefined {
 	// One event owns the request; subsequent ledger observations replace its amount.
-	appendEntry("image-generation-usage", {
-		version: 2, provider: config.genProvider, model: config.genModelId, usage,
-		...(billing ? { billing } : {}),
-		usageEvent: { version: 1, id, relation: "origin" },
-	});
+	try {
+		appendEntry("image-generation-usage", {
+			version: 2, provider: config.genProvider, model: config.genModelId, usage,
+			...(billing ? { billing } : {}),
+			usageEvent: { version: 1, id, relation: "origin" },
+		});
+		return undefined;
+	} catch (error) {
+		return generationErrorMessage(error);
+	}
 }
 
 export function generationUsageRecorder(appendEntry: (type: string, data: unknown) => unknown, config: EffectiveGenConfig, toolCallId?: string) {
 	const receipts = new Map<string, GenerationReceipt>();
+	const usagePersistenceErrors: string[] = [];
 	return {
 		receipts,
+		usagePersistenceErrors,
 		onUsage(usage: ImageGenerationUsage, billing?: ImageGenerationBilling) {
 			const key = billing?.taskId ?? "request";
 			const receipt: GenerationReceipt = { id: receipts.get(key)?.id ?? "image-generation:" + randomUUID(),
 				provider: config.genProvider!, model: config.genModelId!, usage,
 				...(billing ? { billing: { ...billing, ...(toolCallId ? { toolCallId } : {}) } } : {}) };
 			receipts.set(key, receipt);
-			recordGenerationUsage(appendEntry, config, usage, receipt.billing, receipt.id);
+			const persistenceError = recordGenerationUsage(appendEntry, config, usage, receipt.billing, receipt.id);
+			if (persistenceError) usagePersistenceErrors.push(persistenceError);
 		},
 	};
 }
@@ -716,50 +763,57 @@ export async function generateWithAsyncTask(
 			if (bytes.length === 0 || bytes.length > maxBytes) {
 				throw new Error(`APIMart reference upload must be non-empty and at most ${maxBytes / 1024 / 1024} MB.`);
 			}
-			const form = new FormData();
-			form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
-			const upload = await fetchGeneration(new URL("uploads/images", baseUrl), {
-				method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
-			}, "reference upload", config.proxyUrl);
-			const text = await upload.text();
-			let json: any = {};
-			try { json = text ? JSON.parse(text) : {}; } catch {}
-			if (!upload.ok) throw new Error(`APIMart reference upload failed (${upload.status}): ${text.slice(0, 300)}`);
-			const url = json.url ?? json.data?.url;
-			if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
-			references.push(url);
+			const uploadUrl = new URL("uploads/images", baseUrl);
+			try {
+				const form = new FormData();
+				form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
+				const upload = await fetchGeneration(uploadUrl, {
+					method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
+				}, "reference upload", config.proxyUrl);
+				const text = await upload.text();
+				let json: any = {};
+				try { json = text ? JSON.parse(text) : {}; } catch {}
+				if (!upload.ok) throw new Error(`APIMart reference upload failed (${upload.status}): ${text.slice(0, 300)}`);
+				const url = json.url ?? json.data?.url;
+				if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
+				references.push(url);
+			} catch (error) {
+				throw wrapGenerationStage("APIMart reference upload", uploadUrl, error);
+			}
 		}
 		payload.image_urls = references;
 	}
 
-	const submitRes = await fetchGeneration(`${baseUrl}images/generations`, {
-		method: "POST",
-		headers,
-		body: JSON.stringify(payload),
-		signal,
-	}, "task submission", config.proxyUrl).catch((error) => {
-		opts.onUsage?.(normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing", size, resolution, quality, requestedImages: opts.n ?? 1 });
-		throw error;
-	});
-
-	const submitText = await submitRes.text();
+	const submitUrl = `${baseUrl}images/generations`;
 	let submitJson: any = {};
-	try { submitJson = submitText ? JSON.parse(submitText) : {}; } catch {}
-	if (!submitRes.ok) {
-		throw new Error(`APIMart submit failed (${submitRes.status}): ${submitText.slice(0, 300)}`);
+	try {
+		const submitRes = await fetchGeneration(submitUrl, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(payload),
+			signal,
+		}, "task submission", config.proxyUrl);
+		const submitText = await submitRes.text();
+		try { submitJson = submitText ? JSON.parse(submitText) : {}; } catch {}
+		if (!submitRes.ok) {
+			throw new Error(`APIMart submit failed (${submitRes.status}): ${submitText.slice(0, 300)}`);
+		}
+	} catch (error) {
+		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing", size, resolution, quality, requestedImages: opts.n ?? 1 });
+		throw wrapGenerationStage("APIMart task submission", submitUrl, error);
 	}
 
 	const submitted = Array.isArray(submitJson.data) ? submitJson.data : [submitJson.data ?? submitJson];
 	const taskIds = [...new Set(submitted.map((item: any) => billingRequestId(item?.task_id ?? item?.id)).filter(Boolean))] as string[];
 	if (taskIds.length === 0) {
-		opts.onUsage?.(normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing" });
+		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing" });
 		throw new Error("APIMart submit: no task_id in response");
 	}
 	const knownProvider = generationBillingProvider(prov.baseUrl) === "apimart";
 	const contexts = taskIds.map((taskId): ImageGenerationBilling => ({ status: knownProvider ? "pending" : "unavailable",
 		source: knownProvider ? "apimart-task" : undefined, currency: "USD", taskId, startedAt, size, resolution, quality,
 		requestedImages: taskIds.length > 1 ? 1 : opts.n ?? 1, reason: knownProvider ? "task-pending" : "unsupported-provider" }));
-	for (const context of contexts) opts.onUsage?.(normalizeImageGenerationUsage(undefined), context);
+	for (const context of contexts) notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), context);
 	const urls: string[] = [];
 	for (const context of contexts) {
 		const deadline = Date.now() + 180000;
@@ -768,33 +822,41 @@ export async function generateWithAsyncTask(
 			if (signal?.aborted) throw new Error("APIMart task " + context.taskId + " aborted; billing will be reconciled without resubmitting.");
 			const taskUrl = new URL("tasks/" + encodeURIComponent(context.taskId!), baseUrl);
 			taskUrl.searchParams.set("language", "en");
-			const pollRes = await fetchGeneration(taskUrl, { headers: { authorization: headers.authorization ?? "" }, signal }, "task polling", config.proxyUrl);
-			if (!pollRes.ok) throw new Error("APIMart task query failed (" + pollRes.status + ")");
-			const task: any = await pollRes.json();
-			const data = task.data && typeof task.data === "object" ? task.data : task;
-			if (data.id && data.id !== context.taskId) throw new Error("APIMart task response identity mismatch; billing remains pending.");
-			const status = String(data.status ?? "");
-			const images = data.result?.images ?? [];
-			const resultUrls = images.flatMap((entry: any) => Array.isArray(entry?.url) ? entry.url : [entry?.url]).filter((url: unknown) => typeof url === "string");
-			const terminal = ["completed", "success", "failed", "error", "canceled", "cancelled"].includes(status);
-			if (terminal || resultUrls.length > 0) {
-				const billing = knownProvider ? apimartTaskBilling(data, { ...context, returnedImages: resultUrls.length })
-					: { ...context, returnedImages: resultUrls.length };
-				opts.onUsage?.(normalizeImageGenerationUsage(data.usage, config.genModelId), billing);
-				if (["failed", "error", "canceled", "cancelled"].includes(status)) throw new Error("APIMart task " + context.taskId + " " + status + "; check the billing record before retrying.");
-				if (resultUrls.length === 0) throw new Error("APIMart task " + context.taskId + " completed but no image URLs found");
-				urls.push(...resultUrls);
-				completed = true;
-				break;
+			try {
+				const pollRes = await fetchGeneration(taskUrl, { headers: { authorization: headers.authorization ?? "" }, signal }, "task polling", config.proxyUrl);
+				if (!pollRes.ok) throw new Error("APIMart task query failed (" + pollRes.status + ")");
+				const task: any = await pollRes.json();
+				const data = task.data && typeof task.data === "object" ? task.data : task;
+				if (data.id && data.id !== context.taskId) throw new Error("APIMart task response identity mismatch; billing remains pending.");
+				const status = String(data.status ?? "");
+				const images = data.result?.images ?? [];
+				const resultUrls = images.flatMap((entry: any) => Array.isArray(entry?.url) ? entry.url : [entry?.url]).filter((url: unknown) => typeof url === "string");
+				const terminal = ["completed", "success", "failed", "error", "canceled", "cancelled"].includes(status);
+				if (terminal || resultUrls.length > 0) {
+					const billing = knownProvider ? apimartTaskBilling(data, { ...context, returnedImages: resultUrls.length })
+						: { ...context, returnedImages: resultUrls.length };
+					notifyUsage(opts.onUsage, normalizeImageGenerationUsage(data.usage, config.genModelId), billing);
+					if (["failed", "error", "canceled", "cancelled"].includes(status)) throw new Error("APIMart task " + context.taskId + " " + status + "; check the billing record before retrying.");
+					if (resultUrls.length === 0) throw new Error("APIMart task " + context.taskId + " completed but no image URLs found");
+					urls.push(...resultUrls);
+					completed = true;
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 2000));
+			} catch (error) {
+				throw wrapGenerationStage("APIMart task polling", taskUrl, error);
 			}
-			await new Promise((r) => setTimeout(r, 2000));
 		}
 		if (!completed) throw new Error("APIMart task " + context.taskId + " timed out; billing is pending. Do not resubmit automatically.");
 	}
 	const prefix = opts.filename ?? "generated-image";
 	const out: string[] = [];
 	for (const u of urls.slice(0, opts.n ?? 1)) {
-		out.push(await downloadToFile(u, config.outputDir, prefix, signal, config.proxyUrl));
+		try {
+			out.push(await downloadToFile(u, config.outputDir, prefix, signal, config.proxyUrl));
+		} catch (error) {
+			throw wrapGenerationStage("APIMart result download", u, error);
+		}
 	}
 	return out;
 }
@@ -850,9 +912,9 @@ export async function generateWithSync(
 	};
 
 	const unobservedRequest = (error: unknown): never => {
-		opts.onUsage?.(normalizeImageGenerationUsage(undefined), { currency: "USD", status: "unavailable", startedAt,
+		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { currency: "USD", status: "unavailable", startedAt,
 			source: generationBillingProvider(prov.baseUrl) === "laozhang" ? "laozhang-log" : undefined,
-			size, quality, requestedImages: opts.n ?? 1, reason: "request-id-missing" });
+			 size, quality, requestedImages: opts.n ?? 1, reason: "request-id-missing" });
 		throw error;
 	};
 
@@ -869,13 +931,18 @@ export async function generateWithSync(
 			const { bytes, mimeType } = dataUriToBytes(ref);
 			form.append(isGptImage25(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
 		}
-		const res = await fetchGeneration(new URL("images/edits", baseUrl), {
-			method: "POST",
-			headers,
-			body: form,
-			signal,
-		}, "edit", config.proxyUrl).catch(unobservedRequest);
-		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edited-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+		const editUrl = new URL("images/edits", baseUrl);
+		try {
+			const res = await fetchGeneration(editUrl, {
+				method: "POST",
+				headers,
+				body: form,
+				signal,
+			}, "edit", config.proxyUrl).catch(unobservedRequest);
+			return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edited-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+		} catch (error) {
+			throw wrapGenerationStage("image edit", editUrl, error);
+		}
 	}
 
 	const payload: Record<string, unknown> = {
@@ -889,19 +956,24 @@ export async function generateWithSync(
 	if (quality) payload.quality = quality;
 	headers["content-type"] = "application/json";
 
-	const res = await fetchGeneration(new URL("images/generations", baseUrl), {
-		method: "POST",
-		headers,
-		body: JSON.stringify(payload),
-		signal,
-	}, "generation", config.proxyUrl).catch(unobservedRequest);
-	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "generated-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+	const generationUrl = new URL("images/generations", baseUrl);
+	try {
+		const res = await fetchGeneration(generationUrl, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(payload),
+			signal,
+		}, "generation", config.proxyUrl).catch(unobservedRequest);
+		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "generated-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+	} catch (error) {
+		throw wrapGenerationStage("image generation", generationUrl, error);
+	}
 }
 
 async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string,
 	onUsage?: (usage: ImageGenerationUsage, billing?: ImageGenerationBilling) => void, signal?: AbortSignal, proxyUrl?: string, billing?: ImageGenerationBilling): Promise<string[]> {
 	const text = await res.text().catch((error) => {
-		if (res.ok) onUsage?.(normalizeImageGenerationUsage(undefined), billing);
+		if (res.ok) notifyUsage(onUsage, normalizeImageGenerationUsage(undefined), billing);
 		throw error;
 	});
 	let json: any = {};
@@ -911,17 +983,25 @@ async function parseOpenAiGenResponse(res: Response, count: number, dir: string,
 	}
 	// Preserve charged usage even if decoding or writing the returned image fails.
 	const data = Array.isArray(json.data) ? json.data : [];
-	onUsage?.(normalizeImageGenerationUsage(json.usage), billing ? { ...billing, returnedImages: data.length } : undefined);
+	notifyUsage(onUsage, normalizeImageGenerationUsage(json.usage), billing ? { ...billing, returnedImages: data.length } : undefined);
 	if (data.length === 0) throw new Error("No image data returned from provider");
 
 	const out: string[] = [];
 	for (const item of data.slice(0, count)) {
 		if (item.b64_json) {
-			const bytes = new Uint8Array(Buffer.from(item.b64_json, "base64"));
-			const ext = sniffImageExt(bytes, ".png");
-			out.push(await saveImageBytes(dir, prefix, bytes, ext));
+			try {
+				const bytes = new Uint8Array(Buffer.from(item.b64_json, "base64"));
+				const ext = sniffImageExt(bytes, ".png");
+				out.push(await saveImageBytes(dir, prefix, bytes, ext));
+			} catch (error) {
+				throw new GenerationStageError("image file save", "local output directory", error);
+			}
 		} else if (item.url) {
-			out.push(await downloadToFile(item.url, dir, prefix, signal, proxyUrl));
+			try {
+				out.push(await downloadToFile(item.url, dir, prefix, signal, proxyUrl));
+			} catch (error) {
+				throw wrapGenerationStage("image result download", item.url, error);
+			}
 		}
 	}
 	return out;
