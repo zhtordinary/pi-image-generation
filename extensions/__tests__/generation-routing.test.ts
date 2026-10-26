@@ -342,6 +342,15 @@ describe("generation-only tool routing", () => {
 		assert.equal(fetch.mock.callCount(), 0);
 	});
 
+	it("labels local reference preparation failures before any provider request", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		const missing = join(root, "missing-stage.png");
+		await h.hooks.get("before_agent_start")({ prompt: `@${missing}` }, h.ctx);
+		const result = await generate(h);
+		assert.match(result.content[0].text, /reference preparation.*ENOENT/i);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
 	it("reports missing, non-image, and oversized local references before any provider request", async (t) => {
 		const h = harness(); const fetch = mockProvider(t);
 		const invalid = join(root, "invalid.png"); await writeFile(invalid, "not an image");

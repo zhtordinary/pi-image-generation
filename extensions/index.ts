@@ -13,6 +13,7 @@ import {
 	recordGenerationUsage,
 	generationUsageRecorder,
 	generationErrorMessage,
+	GenerationStageError,
 	reconcileGenerationReceipt,
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
@@ -285,27 +286,31 @@ export default function activate(pi: any) {
 				const referenceMode = params.reference_mode as GenerationReferenceMode | undefined;
 				let imageUrls: string[] = [];
 
-				if (explicitRefs.length > 0) {
-					if ((referenceMode && referenceMode !== "none") || params.reference_indices?.length) {
-						throw new Error("image_urls cannot be combined with automatic reference selection.");
-					}
-					for (const ref of explicitRefs) {
-						if (/^https?:\/\//i.test(ref)) {
-							imageUrls.push(ref);
-						} else {
-							imageUrls.push(await localImageToDataUri(ref, extCtx.cwd));
+				try {
+					if (explicitRefs.length > 0) {
+						if ((referenceMode && referenceMode !== "none") || params.reference_indices?.length) {
+							throw new Error("image_urls cannot be combined with automatic reference selection.");
 						}
+						for (const ref of explicitRefs) {
+							if (/^https?:\/\//i.test(ref)) {
+								imageUrls.push(ref);
+							} else {
+								imageUrls.push(await localImageToDataUri(ref, extCtx.cwd));
+							}
+						}
+					} else {
+						const resolution = resolveGenerationReferences(
+							action,
+							referenceMode,
+							params.reference_indices,
+							state.currentTurnReferences,
+							state.recentTurnReferences,
+						);
+						imageUrls = await Promise.all(resolution.images.map(({ image }) =>
+							"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
 					}
-				} else {
-					const resolution = resolveGenerationReferences(
-						action,
-						referenceMode,
-						params.reference_indices,
-						state.currentTurnReferences,
-						state.recentTurnReferences,
-					);
-					imageUrls = await Promise.all(resolution.images.map(({ image }) =>
-						"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
+				} catch (error) {
+					throw new GenerationStageError("reference preparation", "local reference", error);
 				}
 
 				const { onUsage } = recorder;
