@@ -95,8 +95,29 @@ describe("generation-only tool routing", () => {
 		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
 		await start({}, h.ctx);
 		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
-			version: 1, revision: "inline-responses-1", inlineImageDelivery: true, declaredToolChoiceAuto: true,
+			version: 1, revision: "actual-billing-1", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true,
 		} }]);
+	});
+
+	it("cancels owned reconciliation timers on shutdown and session switches", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		for (const stop of ["session_shutdown", "session_before_switch"]) {
+			const h = harness();
+			let reads = 0;
+			h.ctx.sessionManager.getEntries = () => {
+				reads++;
+				return [{ type: "custom", customType: "image-generation-usage", data: { version: 2,
+					provider: "fixture", model: "gpt-image-2", usage: { usageAvailable: false },
+					usageEvent: { id: "image-generation:lifecycle" }, billing: { status: "pending", source: "apimart-task", currency: "USD", taskId: "task-fixture", startedAt: Date.now() } } }] as any;
+			};
+			await h.hooks.get("session_start")({}, h.ctx);
+			const before = reads;
+			await h.hooks.get(stop)({}, h.ctx);
+			t.mock.timers.tick(60_000);
+			await Promise.resolve();
+			assert.equal(reads, before);
+			assert.equal(h.entries.length, 1);
+		}
 	});
 
 	it("captures references without analysis, file loading, network calls, or prompt/image rewriting", async (t) => {
@@ -108,7 +129,7 @@ describe("generation-only tool routing", () => {
 		assert.equal(result, undefined);
 		assert.deepEqual(event, original);
 		assert.equal(fetch.mock.callCount(), 0);
-		assert.deepEqual([...h.hooks.keys()], ["session_start", "before_agent_start", "before_provider_request", "message_end"]);
+		assert.deepEqual([...h.hooks.keys()], ["session_start", "session_before_switch", "session_shutdown", "before_agent_start", "before_provider_request", "message_end"]);
 	});
 
 	it("binds Responses auto tool choice to the declared functions without changing model or user input", async () => {

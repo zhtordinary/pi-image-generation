@@ -33,7 +33,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 
 ## 输出选项兼容
 
-`gpt-image-2` 正常支持生图。对未暴露背景/格式控制字段的后端，`background=auto/opaque`、默认或显式 PNG 及 PNG 的压缩值会自动省略，不会阻止生成或切换模型；显式透明背景、JPEG/WebP 等非默认要求若无法兑现，会报告具体选项，而不是静默忽略。APIMart 本地参考图统一先上传为 URL：GPT Image 2 最多 15 张，2.5 最多 16 张。
+`gpt-image-2` 正常支持生图。对未暴露背景/格式控制字段的后端，`background=auto/opaque`、默认或显式 PNG 及 PNG 的压缩值会自动省略，不会阻止生成或切换模型；显式透明背景、JPEG/WebP 等非默认要求若无法兑现，会报告具体选项，而不是静默忽略。APIMart 本地参考图统一先上传为 URL：GPT Image 2 最多 15 张、Official 与 2.5 最多 16 张、Gemini 最多 14 张。GPT Image 2、Gemini Flash/Pro 的 n 只能为 1；Official 与 Lite 可为 1–4。Flash 本地上传不超过 10 MB。
 
 ## GPT Image 2.5
 
@@ -42,7 +42,15 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；实际发送字段按后端能力处理，默认输出选项不会限制旧模型生图。工具保持每次 1–4 张，不新增流式返回。
 - APIMart 的本地参考图通过 `/v1/uploads/images` 上传后使用返回的 HTTP(S) URL，每张不超过 20 MB；GPT Image 2 最多 15 张、2.5 最多 16 张。服务商临时保存参考图 72 小时；插件只在实际调用生图工具时上传，上传失败不会继续提交生成任务。协议来源：[APIMart GPT Image 2.5](https://docs.apimart.ai/en/api-reference/images/gpt-image-2.5/generation)、[参考图上传](https://docs.apimart.ai/en/api-reference/uploads/images)。
 - 不向 2.5 发送 `response_format` 或 `input_fidelity`。返回 base64 图片按实际内容保存；旧兼容网关保留原有请求格式。
-- 官方 token 单价与参数来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。生图用量通过 `image-generation-usage` 会话记录进入 Reader 的共享计费链路；文本/图片 token 分开计价，价格由统一 `genai-prices` 提供。未返回可验证 usage 的服务商显示费用未知。
+- 官方 token 单价与参数来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。生图用量通过 `image-generation-usage` 会话记录进入 Reader 的共享计费链路；文本/图片 token 分开计价，价格由统一 `genai-prices` 提供。供应商确认的实际扣款优先于 token 估算；缺少实际金额及可验证 usage 时显示费用未知。
+
+## 实际扣费与自动对账
+
+- `image-generation-usage` 的 version 2 在稳定 usageEvent 上保存 `billing`，包括状态、USD 金额、原始 credits/quota、任务/请求 ID、toolCallId 和请求参数。后续确认不增加第二笔费用，多任务提交逐项登记；下载失败和超时不抹掉供应商消耗。
+- APIMart 从原任务查询的终态保存 `cost` 与 `credits_cost`。10 credits = 1 USD；缺字段、未完成或单位矛盾保持待确认，明确的零值才是零费用。
+- 老张仅对官方 HTTPS 域名用服务端 `PI_IMAGE_GEN_LAOZHANG_ACCESS_TOKEN` 查询 `/api/log/self`。该系统令牌不同于生图 Key，不写同步配置、前端、工具结果或日志。只有响应标识与日志 request_id、模型、消费类型精确匹配且分页完整时，按 `quota / 500000` 确认 USD。缺少权限或标识不猜配，也不阻止图片交付。
+- 对账首次延迟 2 秒，之后每 30 秒最多 20 轮，每轮最多 20 条，单次 GET 超时 8 秒；会话启动恢复 24 小时内的未确认记录。新显式生图重置查询预算；会话切换/关闭/重载取消自有定时器与查询，落盘前核对 owner，旧响应不能写进替换后的会话。
+- 对账只查询原请求，不自动重发付费生成；高权限凭据的设置、既有进程环境加载及真实付费请求需分别授权验收。Reader 模型设置展示的当前公开报价不参与历史扣费计算。
 
 离线验证（不调用付费 API，测试使用独立临时 agent 配置）：
 
@@ -50,4 +58,4 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `inline-responses-1`。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `actual-billing-1`。

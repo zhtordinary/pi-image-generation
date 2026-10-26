@@ -11,21 +11,27 @@ import {
 	MAX_GEN_CALLS_PER_TURN,
 	readGeneratedImageContent,
 	recordGenerationUsage,
+	generationUsageRecorder,
+	reconcileGenerationReceipt,
 	resolveEffectiveConfig,
-	type ImageGenerationUsage,
 	resolveGenerationReferences,
 	type GenerationAction,
 	type GenerationReferenceMode,
 	type GenerationReference,
 } from "./internal.ts";
 
-const RUNTIME_REVISION = "inline-responses-1";
+import { latestGenerationReceipts } from "./billing.ts";
+
+const RUNTIME_REVISION = "actual-billing-1";
 
 interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
 	recentTurnReferences: GenerationReference[];
 	genCallCount: number;
 	pendingGeneratedFiles?: string[];
+	billingTimer?: ReturnType<typeof setTimeout>;
+	billingAbort?: AbortController;
+	billingPasses?: number;
 }
 
 export default function activate(pi: any) {
@@ -44,11 +50,65 @@ export default function activate(pi: any) {
 		return state;
 	}
 
-	pi.on("session_start", () => {
+	let billingStopped = false;
+	let billingOwner: object | undefined;
+	let billingState: SessionImageState | undefined;
+	function stopBilling() {
+		billingStopped = true;
+		if (billingState?.billingTimer) clearTimeout(billingState.billingTimer);
+		billingState?.billingAbort?.abort();
+		if (billingState) billingState.billingTimer = undefined;
+		billingOwner = undefined;
+	}
+	function scheduleBilling(ctx: ExtensionContext) {
+		if (billingStopped || (billingOwner && billingOwner !== ctx.sessionManager)) return;
+		const state = getSessionState(ctx);
+		if (state.billingTimer || (state.billingPasses ?? 0) >= 20) return;
+		const pending = latestGenerationReceipts(ctx.sessionManager.getEntries()).filter((receipt) => {
+			const b = receipt.billing!;
+			return b.status !== "confirmed" && Date.now() - b.startedAt < 24 * 60 * 60 * 1000
+				&& (b.source === "apimart-task" || (b.source === "laozhang-log" && b.requestId && process.env.PI_IMAGE_GEN_LAOZHANG_ACCESS_TOKEN));
+		}).slice(-20);
+		if (pending.length === 0) return;
+		billingOwner = ctx.sessionManager;
+		billingState = state;
+		if (!state.billingAbort || state.billingAbort.signal.aborted) state.billingAbort = new AbortController();
+		const signal = state.billingAbort.signal;
+		state.billingTimer = setTimeout(async () => {
+			state.billingPasses = (state.billingPasses ?? 0) + 1;
+			try {
+				const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
+				for (const receipt of pending) {
+					if (signal.aborted || billingOwner !== ctx.sessionManager) return;
+					const next = await reconcileGenerationReceipt(receipt, config, signal);
+					if (signal.aborted || billingOwner !== ctx.sessionManager) return;
+					if (JSON.stringify(next) !== JSON.stringify(receipt)) recordGenerationUsage(pi.appendEntry,
+						{ ...config, genProvider: next.provider, genModelId: next.model }, next.usage, next.billing, next.id);
+				}
+			} catch { /* Ledger availability does not affect generation or the model turn. */ } finally {
+				if (state.billingAbort?.signal === signal) state.billingTimer = undefined;
+				if (!signal.aborted && billingOwner === ctx.sessionManager) scheduleBilling(ctx);
+			}
+		}, (state.billingPasses ?? 0) === 0 ? 2_000 : 30_000);
+		state.billingTimer.unref?.();
+	}
+	pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
+		stopBilling();
+		billingStopped = false;
+		if (ctx?.sessionManager) {
+			const state = getSessionState(ctx);
+			state.billingAbort = new AbortController();
+			state.billingPasses = 0;
+			billingOwner = ctx.sessionManager;
+			billingState = state;
+			scheduleBilling(ctx);
+		}
 		pi.appendEntry("image-generation-runtime", {
-			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true,
+			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true,
 		});
 	});
+	pi.on("session_before_switch", stopBilling);
+	pi.on("session_shutdown", stopBilling);
 
 	// Keep generation references local; files are loaded only by generate_image.
 	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
@@ -121,6 +181,7 @@ export default function activate(pi: any) {
 			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
+			"If generation times out or disconnects, do not resubmit automatically: the provider may already have charged it. Reconciliation only queries the original request; ask before a new paid attempt.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
 		parameters: Type.Object({
@@ -163,7 +224,7 @@ export default function activate(pi: any) {
 			output_compression: Type.Optional(Type.Integer({ minimum: 0, maximum: 100,
 				description: "JPEG/WebP compression quality when supported (integer 0–100); ignored for PNG/default PNG. Default output controls never require switching to GPT Image 2.5.",
 			})),
-			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1 })),
+			n: Type.Optional(Type.Integer({ minimum: 1, maximum: 4, default: 1, description: "Requested image count; model limits may be lower. APIMart GPT Image 2, Flash and Pro require n=1." })),
 			image_urls: Type.Optional(Type.Array(Type.String({
 				description:
 					"Explicit reference image(s): local file paths (absolute or relative to session cwd) or http(s) URLs. Do not combine with automatic reference selection.",
@@ -214,6 +275,8 @@ export default function activate(pi: any) {
 				};
 			}
 
+			state.billingPasses = 0;
+			const recorder = generationUsageRecorder(pi.appendEntry, config, _toolCallId);
 			try {
 				const explicitRefs = Array.isArray(params.image_urls) ? params.image_urls : [];
 				const action = params.action as GenerationAction | undefined;
@@ -243,7 +306,7 @@ export default function activate(pi: any) {
 						"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
 				}
 
-				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(pi.appendEntry, config, usage);
+				const { onUsage } = recorder;
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					files = await generateWithAsyncTask(
@@ -292,17 +355,18 @@ export default function activate(pi: any) {
 						type: "text" as const,
 						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`,
 					}, ...inlineImages],
-					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length },
+					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, imageGeneration: [...recorder.receipts.values()] },
 				};
 			} catch (err) {
 				return {
 					isError: true,
+					details: { imageGeneration: [...recorder.receipts.values()] },
 					content: [{
 						type: "text" as const,
 						text: `Error during image generation: ${err instanceof Error ? err.message : String(err)}`,
 					}],
 				};
-			}
+			} finally { scheduleBilling(extCtx); }
 		},
 	});
 
@@ -322,9 +386,10 @@ export default function activate(pi: any) {
 				return;
 			}
 
+			getSessionState(cmdCtx).billingPasses = 0;
 			cmdCtx.ui.notify(`Generating image via ${config.genProvider}/${config.genModelId}...`, "info");
 			try {
-				const onUsage = (usage: ImageGenerationUsage) => recordGenerationUsage(pi.appendEntry, config, usage);
+				const { onUsage } = generationUsageRecorder(pi.appendEntry, config);
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					files = await generateWithAsyncTask(config, { prompt, onUsage }, cmdCtx.signal);
@@ -334,7 +399,7 @@ export default function activate(pi: any) {
 				cmdCtx.ui.notify(`Image saved: ${files.join(", ")}`, "info");
 			} catch (err) {
 				cmdCtx.ui.notify(`Generation failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-			}
+			} finally { scheduleBilling(cmdCtx); }
 		},
 	});
 
