@@ -1,8 +1,11 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
-import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+export * from "./config.ts";
+import { expandLeadingTilde, getAgentDir, generationCapabilities, resolveGenParams, isGptImage25, type EffectiveGenConfig, type GenerationAction, type GenerationReferenceMode, type GenerationReference, type GenerationOwner } from "./config.ts";
+import { mkdir, readFile, stat, writeFile, open, lstat, rename, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { extname, join, resolve } from "node:path";
+import { randomUUID, createHash } from "node:crypto";
+import { GenerationTaskStore, generationTaskId, checkTaskOwner, type GenerationTask } from "./tasks.ts";
+export { GenerationTaskStore, type GenerationTask } from "./tasks.ts";
 import { createRequire } from "node:module";
 
 import { apimartTaskBilling, billingRequestId, generationBillingProvider, queryLaozhangCharge, type GenerationReceipt, type GenerationUsage, type ImageGenerationBilling } from "./billing.ts";
@@ -42,11 +45,12 @@ function wrapGenerationStage(stage: string, input: string | URL, error: unknown)
 }
 
 function notifyUsage(
-	onUsage: ((usage: ImageGenerationUsage, billing?: ImageGenerationBilling) => void) | undefined,
+	onUsage: ((usage: ImageGenerationUsage, billing?: ImageGenerationBilling, receiptId?: string) => void) | undefined,
 	usage: ImageGenerationUsage,
 	billing?: ImageGenerationBilling,
+	receiptId?: string,
 ): void {
-	try { onUsage?.(usage, billing); } catch { /* Ledger failures must not mask generation errors or saved images. */ }
+	try { onUsage?.(usage, billing, receiptId); } catch { /* Ledger failures must not mask generation errors or saved images. */ }
 }
 
 async function fetchGeneration(input: string | URL, init: RequestInit, phase: string, proxyUrl?: string): Promise<Response> {
@@ -70,350 +74,6 @@ async function fetchGeneration(input: string | URL, init: RequestInit, phase: st
 }
 
 // ── Types ──────────────────────────────────────────────────────────────────
-
-export type GenerationBackend = "sync" | "async-task";
-
-export interface GenProviderConfig {
-	baseUrl: string;
-	apiKey?: string;
-	models?: (string | { id?: string; name?: string })[];
-}
-
-export interface GenConfigFile {
-	outputDir?: string;
-	defaultProvider?: string;
-	defaultModelId?: string;
-	defaultBackend?: GenerationBackend;
-	providers?: Record<string, GenProviderConfig>;
-}
-
-export interface EffectiveGenConfig {
-	genEnabled: "on" | "off";
-	genProvider?: string;
-	genModelId?: string;
-	genBackend?: GenerationBackend;
-	genSize?: string;
-	genResolution?: string;
-	genQuality?: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
-	proxyUrl?: string;
-	outputDir: string;
-	providers: Record<string, GenProviderConfig>;
-}
-
-export type GenerationAction = "generate" | "edit";
-export type GenerationReferenceMode = "none" | "auto_current" | "all_current" | "selected_current";
-export type GenerationReference = { data: string; mimeType: string } | { path: string };
-
-export interface GenerationCapabilities {
-	backends: readonly GenerationBackend[];
-	ratios?: readonly string[];
-	pixelSizes?: readonly string[];
-	resolutions?: readonly string[];
-	qualities?: readonly string[];
-	maxImages?: number;
-	maxReferences?: number;
-	maxReferenceBytes?: number;
-}
-
-export interface GenerationAdjustment {
-	parameter: "size" | "resolution" | "quality";
-	requested: string;
-	resolved?: string;
-}
-
-export interface ResolvedGenerationParams {
-	size?: string;
-	resolution?: string;
-	quality?: string;
-	adjustments: GenerationAdjustment[];
-}
-
-// ── Capability Table ───────────────────────────────────────────────────────
-// Sources: OpenAI image-generation guide, APIMart and laozhang docs (2026-10-26).
-const GPT_IMAGE_25: GenerationCapabilities = {
-	backends: ["sync", "async-task"],
-	pixelSizes: ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"],
-	qualities: ["auto", "low", "medium", "high", "xhigh", "max"],
-};
-
-function isGptImage25(modelId: string): boolean {
-	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare";
-}
-
-export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
-	"gpt-image-2.5-sunburst": GPT_IMAGE_25,
-	"gpt-image-2.5-flare": GPT_IMAGE_25,
-	"gpt-image-2": {
-		backends: ["async-task"], maxImages: 1, maxReferences: 15,
-		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
-		resolutions: ["1k", "2k", "4k"],
-		qualities: [],
-	},
-	"gpt-image-2-official": {
-		backends: ["async-task"], maxImages: 4, maxReferences: 16,
-		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
-		resolutions: ["1k", "2k", "4k"],
-		qualities: ["auto", "low", "medium", "high"],
-	},
-	"gpt-image-2-vip": {
-		backends: ["sync"],
-		pixelSizes: ["1024x1024", "2048x2048", "3840x2160"],
-		qualities: ["low", "medium", "high"],
-	},
-	"gemini-3.1-flash-image-preview": {
-		backends: ["async-task"], maxImages: 1, maxReferences: 14, maxReferenceBytes: 10 * 1024 * 1024,
-		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9", "1:4", "4:1", "1:8", "8:1"],
-		resolutions: ["0.5K", "1K", "2K", "4K"],
-		qualities: [],
-	},
-	"gemini-3.1-flash-lite-image": {
-		backends: ["async-task"], maxImages: 4, maxReferences: 14,
-		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9"],
-		resolutions: ["1K"],
-		qualities: [],
-	},
-	"gemini-3-pro-image-preview": {
-		backends: ["async-task"], maxImages: 1, maxReferences: 14,
-		ratios: ["auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
-		resolutions: ["1K", "2K", "4K"],
-		qualities: [],
-	},
-};
-
-export function generationCapabilities(backend: GenerationBackend, modelId: string): GenerationCapabilities | undefined {
-	const cap = GEN_CAPABILITIES[modelId];
-	if (!cap || !cap.backends.includes(backend)) return undefined;
-	return isGptImage25(modelId) && backend === "async-task"
-		? { ...cap, pixelSizes: undefined, ratios: GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
-		: cap;
-}
-
-function matchingCapabilityValue(value: string, supported: readonly string[] | undefined): string | undefined {
-	return supported?.find((candidate) => candidate === value || candidate.toLowerCase() === value.toLowerCase());
-}
-
-export function resolveGenParams(
-	modelId: string,
-	configSize: string | undefined,
-	configResolution: string | undefined,
-	configQuality: string | undefined,
-	optsSize?: string,
-	optsResolution?: string,
-	optsQuality?: string,
-	backend: GenerationBackend = "async-task",
-): ResolvedGenerationParams {
-	let size = configSize ?? optsSize;
-	let resolution = configResolution ?? optsResolution;
-	let quality = configQuality ?? optsQuality;
-	const adjustments: GenerationAdjustment[] = [];
-	const cap = generationCapabilities(backend, modelId);
-	if (!cap) return { size, resolution, quality, adjustments };
-
-	if (size) {
-		// A model switch can leave a ratio default inherited from the async backend.
-		if (backend === "sync" && isGptImage25(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
-			adjustments.push({ parameter: "size", requested: size, resolved: "auto" });
-			size = "auto";
-		}
-		const supported = cap.ratios ?? cap.pixelSizes;
-		const matched = matchingCapabilityValue(size, supported);
-		if (matched) {
-			size = matched;
-		} else if (["gpt-image-2", "gpt-image-2-official"].includes(modelId) && /^\d+x\d+$/.test(size)) {
-			const [width, height] = size.split("x").map(Number);
-			if (!width || !height || Math.max(width, height) > 3840 || width * height > 8294400) throw new Error("GPT Image 2 pixel size exceeds the provider bounds.");
-		} else if (isGptImage25(modelId)) {
-			const dimensions = /^(\d+)x(\d+)$/.exec(size);
-			const width = Number(dimensions?.[1]);
-			const height = Number(dimensions?.[2]);
-			if (!dimensions || width % 16 !== 0 || height % 16 !== 0
-				|| Math.max(width, height) > 3840 || Math.min(width, height) <= 0
-				|| Math.max(width, height) / Math.min(width, height) > 3
-				|| width * height < 655360 || width * height > 8294400) {
-				throw new Error("GPT Image 2.5 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
-			}
-		} else {
-			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];
-			adjustments.push(fallback
-				? { parameter: "size", requested: size, resolved: fallback }
-				: { parameter: "size", requested: size });
-			size = fallback;
-		}
-	}
-	if (resolution) {
-		const matched = matchingCapabilityValue(resolution, cap.resolutions);
-		if (matched) {
-			resolution = matched;
-		} else {
-			const fallback = cap.resolutions?.[0];
-			adjustments.push(fallback
-				? { parameter: "resolution", requested: resolution, resolved: fallback }
-				: { parameter: "resolution", requested: resolution });
-			resolution = fallback;
-		}
-	}
-	if (quality) {
-		const matched = matchingCapabilityValue(quality, cap.qualities);
-		if (matched) {
-			quality = matched;
-		} else {
-			adjustments.push({ parameter: "quality", requested: quality });
-			quality = undefined;
-		}
-	}
-	return { size, resolution, quality, adjustments };
-}
-
-// ── Paths & Config ─────────────────────────────────────────────────────────
-
-export const DEFAULT_OUTPUT_DIR = "~/Downloads/pi-generated/Pictures";
-export const MAX_GEN_CALLS_PER_TURN = 5;
-
-export function expandLeadingTilde(p: string): string {
-	if (p === "~") return homedir();
-	if (p.startsWith("~/") || p.startsWith("~\\")) return join(homedir(), p.slice(2));
-	return p;
-}
-
-export function getAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR
-		? expandLeadingTilde(process.env.PI_CODING_AGENT_DIR)
-		: join(homedir(), ".pi", "agent");
-}
-
-function readJsonSafe<T = Record<string, unknown>>(path: string): T {
-	try {
-		return JSON.parse(readFileSync(path, "utf8")) as T;
-	} catch {
-		return {} as T;
-	}
-}
-
-/**
- * Load effective image generation configuration from:
- * 1. Global image-generation.json (~/.pi/agent/image-generation.json)
- * 2. Global multimodal-proxy.json, with the shared file taking precedence for genEnabled
- * 3. Project-scoped override (<cwd>/.pi/image-generation.json or <cwd>/.pi/multimodal-proxy.json)
- * 4. Session custom entry ("vision-proxy-config" or "image-generation-config")
- */
-export function resolveEffectiveConfig(
-	entries: unknown[],
-	cwd: string,
-): EffectiveGenConfig {
-	const agentDir = getAgentDir();
-	const localPath = join(agentDir, "image-generation.local.json");
-	let proxyUrl: string | undefined;
-	if (existsSync(localPath)) {
-		let local: unknown;
-		try { local = JSON.parse(readFileSync(localPath, "utf8")); }
-		catch { throw new Error("Cannot read valid image-generation.local.json."); }
-		const value = (local as { proxyUrl?: unknown } | null)?.proxyUrl;
-		if (value !== undefined) {
-			try {
-				if (typeof value !== "string") throw new Error();
-				const url = new URL(value);
-				if (!["http:", "https:"].includes(url.protocol) || url.pathname !== "/" || url.search || url.hash) throw new Error();
-				proxyUrl = value;
-			} catch { throw new Error("proxyUrl in image-generation.local.json must be an HTTP(S) proxy URL without a path, query or fragment."); }
-		}
-	}
-	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
-	const globalLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.json"));
-	const sharedLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.shared.json"));
-
-	// Project overrides
-	const projectGenFile = readJsonSafe<GenConfigFile>(join(cwd, ".pi", "image-generation.json"));
-	const projectLegacyFile = readJsonSafe<Record<string, unknown>>(join(cwd, ".pi", "multimodal-proxy.json"));
-
-	// Find last session entry
-	let sessionCfg: Record<string, unknown> = {};
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const e = entries[i] as { type?: string; customType?: string; data?: unknown } | null;
-		if (
-			e && e.type === "custom" &&
-			(e.customType === "vision-proxy-config" || e.customType === "image-generation-config" || e.customType === "image-gen-config") &&
-			e.data && typeof e.data === "object"
-		) {
-			sessionCfg = e.data as Record<string, unknown>;
-			break;
-		}
-	}
-
-	// Providers pool
-	const providers: Record<string, GenProviderConfig> = {
-		...(globalGenFile.providers ?? {}),
-		...(projectGenFile.providers ?? {}),
-	};
-
-	// Output dir resolution (project > global > default)
-	const rawOutputDir =
-		(typeof projectGenFile.outputDir === "string" && projectGenFile.outputDir.trim()) ||
-		(typeof projectLegacyFile.outputDir === "string" && projectLegacyFile.outputDir.trim()) ||
-		(typeof globalGenFile.outputDir === "string" && globalGenFile.outputDir.trim()) ||
-		DEFAULT_OUTPUT_DIR;
-	const outputDir = resolve(cwd, expandLeadingTilde(rawOutputDir));
-
-	// Model & Provider resolution
-	const genProvider = (sessionCfg.genProvider as string)
-		?? globalGenFile.defaultProvider
-		?? (globalLegacyFile.genProvider as string);
-
-	const genModelId = (sessionCfg.genModelId as string)
-		?? globalGenFile.defaultModelId
-		?? (globalLegacyFile.genModelId as string);
-
-	// APIMart uses its task protocol even when the model also has a native sync API.
-	let genBackend = genProvider === "apimart" ? "async-task" : (sessionCfg.genBackend as GenerationBackend);
-	if (!genBackend && genModelId && GEN_CAPABILITIES[genModelId]?.backends?.length) {
-		genBackend = GEN_CAPABILITIES[genModelId].backends[0];
-	}
-	if (!genBackend) {
-		genBackend = globalGenFile.defaultBackend
-			?? (globalLegacyFile.genBackend as GenerationBackend);
-	}
-
-	if ((genBackend as string) === "apimart") genBackend = "async-task";
-	if ((genBackend as string) === "registry") genBackend = "sync";
-	if (!genBackend) {
-		genBackend = genProvider === "apimart" ? "async-task" : "sync";
-	}
-
-	// Switch state: session > shared default > local default > off.
-	const defaultGenEnabled = sharedLegacyFile.genEnabled !== undefined
-		? sharedLegacyFile.genEnabled
-		: globalLegacyFile.genEnabled;
-	let genEnabled: "on" | "off" = "off";
-	if (sessionCfg.genEnabled === "on" || sessionCfg.genEnabled === "off") {
-		genEnabled = sessionCfg.genEnabled;
-	} else if (defaultGenEnabled === "on") {
-		genEnabled = "on";
-	}
-
-	// Size, resolution, quality
-	const unsets = Array.isArray(sessionCfg.genOptionsUnset) ? (sessionCfg.genOptionsUnset as string[]) : [];
-	const genSize = unsets.includes("size")
-		? undefined
-		: (sessionCfg.genSize as string) ?? (globalLegacyFile.genSize as string);
-	const genResolution = unsets.includes("resolution")
-		? undefined
-		: (sessionCfg.genResolution as string) ?? (globalLegacyFile.genResolution as string);
-	const genQuality = unsets.includes("quality")
-		? undefined
-		: (sessionCfg.genQuality as EffectiveGenConfig["genQuality"]) ?? (globalLegacyFile.genQuality as any);
-
-	return {
-		genEnabled,
-		genProvider,
-		genModelId,
-		genBackend,
-		genSize,
-		genResolution,
-		genQuality,
-		proxyUrl,
-		outputDir,
-		providers,
-	};
-}
 
 // ── Image Encoding & Reference Helpers ─────────────────────────────────────
 
@@ -642,9 +302,11 @@ export function generationUsageRecorder(appendEntry: (type: string, data: unknow
 	return {
 		receipts,
 		usagePersistenceErrors,
-		onUsage(usage: ImageGenerationUsage, billing?: ImageGenerationBilling) {
+		onUsage(usage: ImageGenerationUsage, billing?: ImageGenerationBilling, receiptId?: string) {
 			const key = billing?.taskId ?? "request";
-			const receipt: GenerationReceipt = { id: receipts.get(key)?.id ?? "image-generation:" + randomUUID(),
+			const previous = receipts.get(key);
+			if (previous?.billing?.status === "confirmed" && billing?.status !== "confirmed") return;
+			const receipt: GenerationReceipt = { id: previous?.id ?? receiptId ?? "image-generation:" + randomUUID(),
 				provider: config.genProvider!, model: config.genModelId!, usage,
 				...(billing ? { billing: { ...billing, ...(toolCallId ? { toolCallId } : {}) } } : {}) };
 			receipts.set(key, receipt);
@@ -655,6 +317,7 @@ export function generationUsageRecorder(appendEntry: (type: string, data: unknow
 }
 
 function validateGenerationLimits(config: EffectiveGenConfig, opts: SyncGenerationOptions): void {
+	if (config.genEnabled !== "on") throw new Error("Image generation is OFF; no paid request was sent.");
 	const cap = generationCapabilities(config.genBackend ?? "sync", config.genModelId!);
 	const count = opts.n ?? 1;
 	const max = cap?.maxImages ?? 4;
@@ -713,152 +376,244 @@ function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): 
 	return outputOptions;
 }
 
-export async function generateWithAsyncTask(
-	config: EffectiveGenConfig,
-	opts: SyncGenerationOptions & { resolution?: string },
-	signal?: AbortSignal,
-): Promise<string[]> {
+export const DEFAULT_GENERATION_WAIT_MS = 300_000;
+export class GenerationPendingError extends Error {
+	readonly task: GenerationTask;
+	constructor(task: GenerationTask) {
+		super(`Image task ${task.id} is still pending; the foreground wait ended, not the provider task. Use generation_task to query or recover it; do not submit again.`);
+		this.name = "GenerationPendingError";
+		this.task = task;
+	}
+}
+export function generationTaskStore(config: EffectiveGenConfig): GenerationTaskStore {
+	return new GenerationTaskStore(config.taskDir ?? join(getAgentDir(), "image-generation-tasks"));
+}
+export function generationRequestParams(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }) {
+	const params = resolveGenParams(config.genModelId!, config.genSize, config.genResolution, config.genQuality,
+		opts.size, opts.resolution, opts.quality, config.genBackend ?? "async-task");
+	if (config.genBackend === "sync" && !params.size) params.size = isGptImage25(config.genModelId!) ? "auto" : "1024x1024";
+	return { ...params, sources: Object.fromEntries((["size", "resolution", "quality"] as const).map((field) => {
+		const configured = ({ size: config.genSize, resolution: config.genResolution, quality: config.genQuality })[field];
+		return [field, configured !== undefined ? config.parameterSources?.[field] ?? "config" : opts[field] !== undefined ? "tool" : "provider"];
+	})) };
+}
+function taskProvider(config: EffectiveGenConfig, task: GenerationTask) {
+	const provider = config.providers[task.provider];
+	if (!provider || provider.baseUrl.replace(/\/$/, "") !== task.baseUrl.replace(/\/$/, "")) {
+		throw new Error("The original image task provider endpoint is unavailable or changed; no request was sent.");
+	}
+	return provider;
+}
+export interface GenerationRecoveryOptions {
+	owner?: GenerationOwner;
+	waitMs?: number;
+	download?: boolean;
+	onUsage?: SyncGenerationOptions["onUsage"];
+	onTask?: (task: GenerationTask) => void;
+}
+function reportTask(task: GenerationTask, options: GenerationRecoveryOptions) {
+	options.onTask?.(task);
+	for (const item of task.tasks) notifyUsage(options.onUsage, item.usage, item.billing, item.receiptId);
+}
+async function fetchTaskResult(task: GenerationTask, config: EffectiveGenConfig, signal?: AbortSignal): Promise<void> {
+	const provider = taskProvider(config, task);
+	const previousState = task.state;
+	for (const item of task.tasks) {
+		if (item.terminal && item.billing.status !== "pending") continue;
+		const wasTerminal = item.terminal;
+		const url = new URL("tasks/" + encodeURIComponent(item.id), task.baseUrl.endsWith("/") ? task.baseUrl : task.baseUrl + "/");
+		url.searchParams.set("language", "en");
+		const timeout = AbortSignal.timeout(20_000);
+		const res = await fetchGeneration(url, { headers: { authorization: "Bearer " + (provider.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "") },
+			redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, "task polling", config.proxyUrl);
+		if (!res.ok) throw new GenerationStageError("APIMart task polling", url.host, new Error(`APIMart task query failed (${res.status}); original task ${task.id} remains recoverable.`));
+		const payload: any = await res.json();
+		const data = payload.data ?? payload;
+		if (data.id && data.id !== item.id) throw new Error("APIMart task response identity mismatch; billing remains pending.");
+		const status = String(data.status ?? "");
+		const urls = (data.result?.images ?? []).flatMap((image: any) => Array.isArray(image?.url) ? image.url : [image?.url]).filter((url: unknown) => typeof url === "string");
+		if (!["completed", "success", "failed", "error", "canceled", "cancelled"].includes(status) && urls.length === 0) continue;
+		const billing = generationBillingProvider(task.baseUrl) === "apimart"
+			? apimartTaskBilling(data, { ...item.billing, returnedImages: urls.length }) : { ...item.billing, returnedImages: urls.length };
+		if (item.billing.status !== "confirmed" || billing.status === "confirmed") item.billing = billing;
+		const usage = normalizeImageGenerationUsage(data.usage, task.model);
+		if (usage.usageAvailable || !item.usage.usageAvailable) item.usage = usage;
+		if (wasTerminal) continue;
+		item.terminal = true;
+		if (["failed", "error", "canceled", "cancelled"].includes(status)) { task.state = "failed"; continue; }
+		if (urls.length === 0) { item.terminal = false; throw new Error(`APIMart task ${task.id} completed but no image URLs found; query the original task again.`); }
+		for (const value of urls) {
+			const image = new URL(value);
+			if (!["http:", "https:"].includes(image.protocol) || image.username || image.password) throw new Error("Invalid image result URL.");
+			task.images.push({ url: value });
+		}
+	}
+	if (task.state !== "failed") task.state = task.tasks.every((item) => item.terminal) ? previousState === "saved" ? "saved" : "ready" : "pending";
+}
+async function saveTaskImages(task: GenerationTask, store: GenerationTaskStore, config: EffectiveGenConfig, signal?: AbortSignal): Promise<void> {
+	for (const image of task.images.slice(0, task.count)) {
+		if (signal?.aborted) throw signal.reason ?? new Error("Image recovery interrupted.");
+		if (image.file) {
+			try {
+				const file = await open(image.file, constants.O_RDONLY | constants.O_NOFOLLOW);
+				let bytes: Uint8Array;
+				try { bytes = await file.readFile(); } finally { await file.close(); }
+				if (bytes.length) {
+					const digest = createHash("sha256").update(bytes).digest("hex");
+					if (!sniffImageExt(bytes, "") || (image.sha256 && image.sha256 !== digest)) throw new Error("Saved image changed; recovery will not overwrite it.");
+					image.sha256 = digest;
+					continue;
+				}
+			} catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+		}
+		const timeout = AbortSignal.timeout(60_000);
+		const response = await fetchGeneration(image.url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, "result download", config.proxyUrl);
+		if (!response.ok) throw new Error(`Image result download failed (${response.status}); recover task ${task.id} without resubmitting.`);
+		const bytes = new Uint8Array(await response.arrayBuffer());
+		const ext = sniffImageExt(bytes, "");
+		if (!ext) throw new Error("Image result download returned no supported image bytes.");
+		if (!image.file) {
+			await mkdir(task.outputDir, { recursive: true });
+			const stem = imageFilenameStem(task.filename, new Date(task.createdAt));
+			for (let index = 1; ; index++) {
+				const file = join(task.outputDir, `${stem}${index === 1 ? "" : "-" + index}${ext}`);
+				try { const handle = await open(file, "wx", 0o600); await handle.close(); image.file = file; break; }
+				catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+			}
+			await store.write(task);
+		}
+		const temp = image.file + "." + randomUUID() + ".tmp";
+		try {
+			await writeFile(temp, bytes, { flag: "wx", mode: 0o600 });
+			try { const current = await lstat(image.file!); if (!current.isFile() || current.size !== 0) throw new Error("Image destination changed; recovery will not overwrite it."); }
+			catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+			await rename(temp, image.file!);
+		} finally { await unlink(temp).catch((e) => { if (e.code !== "ENOENT") throw e; }); }
+		image.sha256 = createHash("sha256").update(bytes).digest("hex");
+		await store.write(task);
+	}
+	task.state = "saved";
+	await store.write(task);
+}
+async function recoverTask(task: GenerationTask, store: GenerationTaskStore, config: EffectiveGenConfig, options: GenerationRecoveryOptions, signal?: AbortSignal): Promise<GenerationTask> {
+	checkTaskOwner(task, options.owner);
+	if (task.state === "submitting" || task.state === "submission_unknown") {
+		throw new Error(`Image task ${task.id} has an unconfirmed submission; never resubmit automatically. Provider reconciliation is required.`);
+	}
+	const deadline = Date.now() + Math.max(0, options.waitMs ?? 0);
+	try {
+		if (task.state !== "pending" && !signal?.aborted && task.tasks.some((item) => item.billing.status === "pending")) {
+			try { await fetchTaskResult(task, config, signal); } catch { /* Unconfirmed billing must not block an available image. */ }
+			await store.write(task);
+		}
+		while (task.state === "pending") {
+			if (signal?.aborted) break;
+			try { await fetchTaskResult(task, config, signal); }
+			finally { await store.write(task); reportTask(task, options); }
+			if (task.state !== "pending" || Date.now() >= deadline) break;
+			await new Promise<void>((done) => {
+				const complete = () => { clearTimeout(timer); signal?.removeEventListener("abort", complete); done(); };
+				const timer = setTimeout(complete, Math.min(2_000, Math.max(0, deadline - Date.now())));
+				signal?.addEventListener("abort", complete, { once: true });
+			});
+		}
+		if ((task.state === "ready" || task.state === "saved") && options.download !== false && !signal?.aborted) await saveTaskImages(task, store, config, signal);
+		return task;
+	} finally { reportTask(task, options); }
+}
+export async function recoverGenerationTask(config: EffectiveGenConfig, id: string, options: GenerationRecoveryOptions = {}, signal?: AbortSignal): Promise<GenerationTask> {
+	const store = generationTaskStore(config);
+	return store.withLock(id, async () => {
+		const task = await store.read(id);
+		if (!task) throw new Error("Image task was not found on this device.");
+		return recoverTask(task, store, config, options, signal);
+	});
+}
+export async function importGenerationReceipt(config: EffectiveGenConfig, receipt: GenerationReceipt, owner?: GenerationOwner): Promise<GenerationTask> {
+	if (receipt.billing?.source !== "apimart-task" || !receipt.billing.taskId || !billingRequestId(receipt.billing.taskId)) throw new Error("Only an identified APIMart task can be recovered.");
+	const provider = config.providers[receipt.provider];
+	if (!provider || generationBillingProvider(provider.baseUrl) !== "apimart") throw new Error("Original task provider is unavailable.");
+	const id = generationTaskId(provider.baseUrl + ":" + receipt.billing.taskId);
+	const store = generationTaskStore(config);
+	return store.withLock(id, async () => {
+		const existing = await store.read(id);
+		if (existing) { checkTaskOwner(existing, owner); return existing; }
+		const task: GenerationTask = { version: 1, id, state: "pending", createdAt: receipt.billing!.startedAt, updatedAt: Date.now(),
+			provider: receipt.provider, model: receipt.model, baseUrl: provider.baseUrl, outputDir: resolve(config.outputDir), filename: "recovered-image",
+			count: receipt.billing!.requestedImages ?? 1, owner, params: { size: receipt.billing!.size, resolution: receipt.billing!.resolution, quality: receipt.billing!.quality, adjustments: [] },
+			tasks: [{ id: receipt.billing!.taskId!, receiptId: receipt.id, usage: receipt.usage, billing: receipt.billing! }], images: [] };
+		await store.write(task); return task;
+	});
+}
+export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }, signal?: AbortSignal): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
-	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
-	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
-
 	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
-	const startedAt = Date.now();
-	const { size, resolution, quality } = resolveGenParams(
-		config.genModelId!,
-		config.genSize,
-		config.genResolution,
-		config.genQuality,
-		opts.size,
-		opts.resolution,
-		opts.quality,
-		"async-task",
-	);
-
-	const payload: Record<string, unknown> = {
-		model: config.genModelId,
-		prompt: opts.prompt,
-		...generationOutputOptions(config.genModelId!, opts),
-	};
-	if (size) payload.size = size;
-	if (resolution) payload.resolution = resolution;
-	if (quality) payload.quality = quality;
-	if (opts.n && opts.n > 1) payload.n = opts.n;
-
-	const headers: Record<string, string> = {
-		"content-type": "application/json",
-	};
-	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-
-	if (opts.imageUrls?.length) {
-		const maxBytes = generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024;
-		const references: string[] = [];
-		for (const [index, ref] of opts.imageUrls.entries()) {
-			if (/^https?:\/\//i.test(ref)) { references.push(ref); continue; }
-			const { bytes, mimeType } = dataUriToBytes(ref);
-			if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) {
-				throw new Error("APIMart reference upload format must be PNG, JPEG, WebP, or GIF.");
-			}
-			if (bytes.length === 0 || bytes.length > maxBytes) {
-				throw new Error(`APIMart reference upload must be non-empty and at most ${maxBytes / 1024 / 1024} MB.`);
-			}
-			const uploadUrl = new URL("uploads/images", baseUrl);
-			try {
-				const form = new FormData();
-				form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
-				const upload = await fetchGeneration(uploadUrl, {
-					method: "POST", headers: { authorization: headers.authorization ?? "" }, body: form, signal,
-				}, "reference upload", config.proxyUrl);
-				const text = await upload.text();
-				let json: any = {};
-				try { json = text ? JSON.parse(text) : {}; } catch {}
-				if (!upload.ok) throw new Error(`APIMart reference upload failed (${upload.status}): ${text.slice(0, 300)}`);
-				const url = json.url ?? json.data?.url;
-				if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
-				references.push(url);
-			} catch (error) {
-				throw wrapGenerationStage("APIMart reference upload", uploadUrl, error);
-			}
-		}
-		payload.image_urls = references;
-	}
-
-	const submitUrl = `${baseUrl}images/generations`;
-	let submitJson: any = {};
-	try {
-		const submitRes = await fetchGeneration(submitUrl, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(payload),
-			signal,
-		}, "task submission", config.proxyUrl);
-		const submitText = await submitRes.text();
-		try { submitJson = submitText ? JSON.parse(submitText) : {}; } catch {}
-		if (!submitRes.ok) {
-			throw new Error(`APIMart submit failed (${submitRes.status}): ${submitText.slice(0, 300)}`);
-		}
-	} catch (error) {
-		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing", size, resolution, quality, requestedImages: opts.n ?? 1 });
-		throw wrapGenerationStage("APIMart task submission", submitUrl, error);
-	}
-
-	const submitted = Array.isArray(submitJson.data) ? submitJson.data : [submitJson.data ?? submitJson];
-	const taskIds = [...new Set(submitted.map((item: any) => billingRequestId(item?.task_id ?? item?.id)).filter(Boolean))] as string[];
-	if (taskIds.length === 0) {
-		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing" });
-		throw new Error("APIMart submit: no task_id in response");
-	}
-	const knownProvider = generationBillingProvider(prov.baseUrl) === "apimart";
-	const contexts = taskIds.map((taskId): ImageGenerationBilling => ({ status: knownProvider ? "pending" : "unavailable",
-		source: knownProvider ? "apimart-task" : undefined, currency: "USD", taskId, startedAt, size, resolution, quality,
-		requestedImages: taskIds.length > 1 ? 1 : opts.n ?? 1, reason: knownProvider ? "task-pending" : "unsupported-provider" }));
-	for (const context of contexts) notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), context);
-	const urls: string[] = [];
-	for (const context of contexts) {
-		const deadline = Date.now() + 180000;
-		let completed = false;
-		while (Date.now() < deadline) {
-			if (signal?.aborted) throw new Error("APIMart task " + context.taskId + " aborted; billing will be reconciled without resubmitting.");
-			const taskUrl = new URL("tasks/" + encodeURIComponent(context.taskId!), baseUrl);
-			taskUrl.searchParams.set("language", "en");
-			try {
-				const pollRes = await fetchGeneration(taskUrl, { headers: { authorization: headers.authorization ?? "" }, signal }, "task polling", config.proxyUrl);
-				if (!pollRes.ok) throw new Error("APIMart task query failed (" + pollRes.status + ")");
-				const task: any = await pollRes.json();
-				const data = task.data && typeof task.data === "object" ? task.data : task;
-				if (data.id && data.id !== context.taskId) throw new Error("APIMart task response identity mismatch; billing remains pending.");
-				const status = String(data.status ?? "");
-				const images = data.result?.images ?? [];
-				const resultUrls = images.flatMap((entry: any) => Array.isArray(entry?.url) ? entry.url : [entry?.url]).filter((url: unknown) => typeof url === "string");
-				const terminal = ["completed", "success", "failed", "error", "canceled", "cancelled"].includes(status);
-				if (terminal || resultUrls.length > 0) {
-					const billing = knownProvider ? apimartTaskBilling(data, { ...context, returnedImages: resultUrls.length })
-						: { ...context, returnedImages: resultUrls.length };
-					notifyUsage(opts.onUsage, normalizeImageGenerationUsage(data.usage, config.genModelId), billing);
-					if (["failed", "error", "canceled", "cancelled"].includes(status)) throw new Error("APIMart task " + context.taskId + " " + status + "; check the billing record before retrying.");
-					if (resultUrls.length === 0) throw new Error("APIMart task " + context.taskId + " completed but no image URLs found");
-					urls.push(...resultUrls);
-					completed = true;
-					break;
+	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
+	opts.onParams?.(params);
+	const store = generationTaskStore(config);
+	const id = generationTaskId(opts.requestKey);
+	const fingerprint = createHash("sha256").update(JSON.stringify([config.genProvider, config.genModelId, prov.baseUrl, opts.prompt, opts.imageUrls, params, opts.n ?? 1])).digest("hex");
+	return store.withLock(id, async () => {
+		let task = await store.read(id);
+		if (task && task.fingerprint !== fingerprint) throw new Error("Image submission identity was reused with different inputs; no request was sent.");
+		if (!task) {
+			const startedAt = Date.now();
+			const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
+			const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
+			const payload: Record<string, unknown> = { model: config.genModelId, prompt: opts.prompt, ...generationOutputOptions(config.genModelId!, opts) };
+			for (const key of ["size", "resolution", "quality"] as const) if (params[key]) payload[key] = params[key];
+			if (opts.n && opts.n > 1) payload.n = opts.n;
+			if (opts.imageUrls?.length) {
+				const maxBytes = generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024;
+				const references: string[] = [];
+				for (const [index, ref] of opts.imageUrls.entries()) {
+					if (/^https?:\/\//i.test(ref)) { references.push(ref); continue; }
+					const { bytes, mimeType } = dataUriToBytes(ref);
+					if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) throw new Error("APIMart reference upload format must be PNG, JPEG, WebP, or GIF.");
+					if (bytes.length === 0 || bytes.length > maxBytes) throw new Error(`APIMart reference upload must be non-empty and at most ${maxBytes / 1024 / 1024} MB.`);
+					const url = new URL("uploads/images", baseUrl);
+					try {
+						const form = new FormData(); form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
+						const res = await fetchGeneration(url, { method: "POST", headers: { authorization: "Bearer " + apiKey }, body: form, signal }, "reference upload", config.proxyUrl);
+						const text = await res.text(); let json: any = {}; try { json = text ? JSON.parse(text) : {}; } catch {}
+						if (!res.ok) throw new Error(`APIMart reference upload failed (${res.status}): ${text.slice(0, 300)}`);
+						const reference = json.url ?? json.data?.url;
+						if (typeof reference !== "string" || !/^https?:\/\//i.test(reference)) throw new Error("APIMart upload returned no valid HTTP(S) URL.");
+						references.push(reference);
+					} catch (error) { throw wrapGenerationStage("APIMart reference upload", url, error); }
 				}
-				await new Promise((r) => setTimeout(r, 2000));
+				payload.image_urls = references;
+			}
+			task = { version: 1, id, state: "submitting", createdAt: startedAt, updatedAt: startedAt, provider: config.genProvider!, model: config.genModelId!,
+				baseUrl: prov.baseUrl, outputDir: resolve(config.outputDir), filename: opts.filename ?? "generated-image", count: opts.n ?? 1,
+				owner: opts.owner, fingerprint, params, tasks: [], images: [] };
+			await store.write(task); opts.onTask?.(task);
+			const submitUrl = new URL("images/generations", baseUrl);
+			try {
+				const res = await fetchGeneration(submitUrl, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + apiKey }, body: JSON.stringify(payload), signal }, "task submission", config.proxyUrl);
+				const text = await res.text(); let json: any = {}; try { json = text ? JSON.parse(text) : {}; } catch {}
+				if (!res.ok) throw new Error(`APIMart submit failed (${res.status}): ${text.slice(0, 300)}`);
+				const submitted = Array.isArray(json.data) ? json.data : [json.data ?? json];
+				const taskIds = [...new Set(submitted.map((item: any) => billingRequestId(item?.task_id ?? item?.id)).filter(Boolean))] as string[];
+				if (!taskIds.length) throw new Error("APIMart submit: no task_id in response");
+				const known = generationBillingProvider(prov.baseUrl) === "apimart";
+				task.tasks = taskIds.map((taskId) => ({ id: taskId, receiptId: "image-generation:" + generationTaskId(prov.baseUrl + ":" + taskId), usage: normalizeImageGenerationUsage(undefined),
+					billing: { status: known ? "pending" : "unavailable", source: known ? "apimart-task" : undefined, currency: "USD", taskId, startedAt,
+						size: params.size, resolution: params.resolution, quality: params.quality, requestedImages: taskIds.length > 1 ? 1 : opts.n ?? 1, reason: known ? "task-pending" : "unsupported-provider" } }));
+				task.state = "pending";
+				await store.write(task); reportTask(task, opts);
 			} catch (error) {
-				throw wrapGenerationStage("APIMart task polling", taskUrl, error);
+				task.state = "submission_unknown"; await store.write(task);
+				notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), { status: "unavailable", currency: "USD", startedAt, reason: "request-id-missing", size: params.size, resolution: params.resolution, requestedImages: opts.n ?? 1 });
+				throw wrapGenerationStage("APIMart task submission", submitUrl, error);
 			}
 		}
-		if (!completed) throw new Error("APIMart task " + context.taskId + " timed out; billing is pending. Do not resubmit automatically.");
-	}
-	const prefix = opts.filename ?? "generated-image";
-	const out: string[] = [];
-	for (const u of urls.slice(0, opts.n ?? 1)) {
-		try {
-			out.push(await downloadToFile(u, config.outputDir, prefix, signal, config.proxyUrl));
-		} catch (error) {
-			throw wrapGenerationStage("APIMart result download", u, error);
-		}
-	}
-	return out;
+		const recovered = await recoverTask(task, store, config, { ...opts, waitMs: opts.waitMs ?? DEFAULT_GENERATION_WAIT_MS }, signal);
+		if (recovered.state === "failed") throw new Error(`APIMart task ${id} failed; check the billing record before retrying.`);
+		if (recovered.state !== "saved") throw new GenerationPendingError(recovered);
+		return recovered.images.slice(0, recovered.count).map((image) => image.file!);
+	});
 }
 
 export interface SyncGenerationOptions {
@@ -871,7 +626,12 @@ export interface SyncGenerationOptions {
 	background?: "auto" | "opaque" | "transparent";
 	output_format?: "png" | "jpeg" | "webp";
 	output_compression?: number;
-	onUsage?: (usage: ImageGenerationUsage, billing?: ImageGenerationBilling) => void;
+	onUsage?: (usage: ImageGenerationUsage, billing?: ImageGenerationBilling, receiptId?: string) => void;
+	owner?: GenerationOwner;
+	requestKey?: string;
+	waitMs?: number;
+	onTask?: (task: GenerationTask) => void;
+	onParams?: (params: ReturnType<typeof generationRequestParams>) => void;
 }
 
 export async function generateWithSync(
@@ -886,6 +646,7 @@ export async function generateWithSync(
 
 	validateGenerationLimits({ ...config, genBackend: "sync" }, opts);
 	const startedAt = Date.now();
+	opts.onParams?.(generationRequestParams({ ...config, genBackend: "sync" }, opts));
 	const { size, quality } = resolveGenParams(
 		config.genModelId!,
 		config.genSize,

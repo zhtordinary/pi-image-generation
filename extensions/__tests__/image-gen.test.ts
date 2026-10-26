@@ -17,7 +17,7 @@ import {
 	resolveGenParams,
 	saveImageBytes,
 	sniffImageExt,
-} from "../internal.ts";
+} from "../../core.ts";
 
 // Config tests never read the real agent directory or credentials.
 const agentDir = await mkdtemp(join(tmpdir(), "pi-image-gen-test-"));

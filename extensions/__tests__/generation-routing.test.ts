@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile, realpath } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { localImageToDataUri, resolveGenerationReferences } from "../internal.ts";
+import { localImageToDataUri, resolveGenerationReferences, generateWithAsyncTask, GenerationPendingError, resolveEffectiveConfig } from "../../core.ts";
 
 // Resolve Pi's existing peer dependency; Node loads TypeScript without a test loader.
 const runtime = createRequire(import.meta.url);
@@ -87,7 +87,7 @@ describe("generation-only tool routing", () => {
 		const text = [h.tool.description, h.tool.promptSnippet, ...h.tool.promptGuidelines].join(" ");
 		for (const pattern of [/style transfer/i, /redraw/i, /image-producing Skill/i,
 			/reading.*preparation/i, /prompt-only/i, /successful.*saved/i]) assert.match(text, pattern);
-		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image"]);
+		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image", "generation_task"]);
 		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
 	});
 
@@ -95,7 +95,7 @@ describe("generation-only tool routing", () => {
 		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
 		await start({}, h.ctx);
 		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
-			version: 1, revision: "stage-errors-2", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
+			version: 1, revision: "independent-tasks-1", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
 		} }]);
 	});
 
@@ -390,6 +390,34 @@ describe("generation-only tool routing", () => {
 			const file = join(root, `format.${extension}`); await writeFile(file, bytes);
 			assert.equal(await localImageToDataUri(file, root), `data:${mime};base64,${bytes.toString("base64")}`);
 		}
+	});
+});
+
+describe("original task tool integration", () => {
+	it("queries and recovers a pending task through the Pi tool without another paid request", async (t) => {
+		const h = harness();
+		const ctx = { ...h.ctx, sessionManager: { getEntries: () => [], getSessionId: () => "task-tool-session" } };
+		let posts = 0, ready = false, task: any;
+		t.mock.method(globalThis, "fetch", async (input: any, init: any) => {
+			if (init?.method === "POST") { posts++; return Response.json({ task_id: "tool-upstream" }); }
+			if (String(input).includes("/tasks/")) return Response.json({ data: { id: "tool-upstream", status: ready ? "completed" : "processing",
+				...(ready ? { result: { images: [{ url: ["https://fixture.invalid/tool-image.png"] }] } } : {}) } });
+			return new Response(png);
+		});
+		const config = { ...resolveEffectiveConfig([], root), genBackend: "async-task" as const };
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", waitMs: 0,
+			owner: { project: await realpath(root), sessionId: "task-tool-session" }, onTask: (value) => { task = value; } }), GenerationPendingError);
+		const tool = h.tools.find((item) => item.name === "generation_task");
+		const pending = await tool.execute("query", { task_id: task.id, action: "status" }, undefined, undefined, ctx);
+		assert.equal(pending.isError, undefined); assert.equal(pending.details.task.state, "pending");
+		ready = true;
+		const restored = await tool.execute("recover", { task_id: task.id, action: "recover" }, undefined, undefined, ctx);
+		assert.equal(restored.isError, undefined); assert.equal(restored.details.task.state, "saved");
+		assert.equal(restored.content[1].type, "image"); assert.match(restored.content[0].text, /without regenerating/); assert.equal(posts, 1);
+		const before = h.entries.length;
+		const other = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "different-session" } };
+		await tool.execute("other-session", { task_id: task.id, action: "recover" }, undefined, undefined, other);
+		assert.equal(h.entries.length, before, "another session's task cannot move its billing into this session");
 	});
 });
 

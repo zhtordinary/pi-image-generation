@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { apimartTaskBilling, generationBillingProvider, latestGenerationReceipts, queryLaozhangCharge, type ImageGenerationBilling } from "../billing.ts";
-import { generateWithAsyncTask, generateWithSync, generationUsageRecorder, normalizeImageGenerationUsage, reconcileGenerationReceipt, resolveGenParams, type EffectiveGenConfig } from "../internal.ts";
+import { after, describe, it } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const taskDir = await mkdtemp(join(tmpdir(), "image-billing-tasks-"));
+after(() => rm(taskDir, { recursive: true, force: true }));
+import { apimartTaskBilling, generationBillingProvider, latestGenerationReceipts, queryLaozhangCharge, type ImageGenerationBilling } from "../../billing.ts";
+import { generateWithAsyncTask, generateWithSync, generationUsageRecorder, normalizeImageGenerationUsage, reconcileGenerationReceipt, resolveGenParams, type EffectiveGenConfig } from "../../core.ts";
 
 const context: ImageGenerationBilling = { status: "pending", currency: "USD", source: "apimart-task", taskId: "task-fixture", startedAt: Date.now(), reason: "task-pending" };
-const config: EffectiveGenConfig = { genEnabled: "on", genProvider: "fixture", genModelId: "gpt-image-2-official", genBackend: "async-task", outputDir: "/unused-fixture-output",
+const config: EffectiveGenConfig = { taskDir, genEnabled: "on", genProvider: "fixture", genModelId: "gpt-image-2-official", genBackend: "async-task", outputDir: "/unused-fixture-output",
   providers: { fixture: { baseUrl: "https://api.apimart.ai/v1", apiKey: "fixture-key" } } };
 
 describe("provider settlement", () => {

@@ -1,0 +1,416 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+
+export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
+
+export type GenerationBackend = "sync" | "async-task";
+
+export interface GenProviderConfig {
+	baseUrl: string;
+	apiKey?: string;
+	models?: (string | { id?: string; name?: string })[];
+}
+
+export interface GenConfigFile {
+	outputDir?: string;
+	defaultProvider?: string;
+	defaultModelId?: string;
+	defaultBackend?: GenerationBackend;
+	providers?: Record<string, GenProviderConfig>;
+}
+
+export interface GenerationOwner {
+	project: string;
+	sessionId?: string;
+}
+
+export interface EffectiveGenConfig {
+	genEnabled: "on" | "off";
+	genProvider?: string;
+	genModelId?: string;
+	genBackend?: GenerationBackend;
+	genSize?: string;
+	genResolution?: string;
+	genQuality?: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
+	proxyUrl?: string;
+	outputDir: string;
+	outputDirGlobal?: string;
+	outputDirProject?: string;
+	providers: Record<string, GenProviderConfig>;
+	taskDir?: string;
+	parameterSources?: Record<string, string>;
+}
+
+export type GenerationAction = "generate" | "edit";
+export type GenerationReferenceMode = "none" | "auto_current" | "all_current" | "selected_current";
+export type GenerationReference = { data: string; mimeType: string } | { path: string };
+
+export interface GenerationCapabilities {
+	note?: string;
+	backends: readonly GenerationBackend[];
+	ratios?: readonly string[];
+	pixelSizes?: readonly string[];
+	resolutions?: readonly string[];
+	qualities?: readonly string[];
+	maxImages?: number;
+	maxReferences?: number;
+	maxReferenceBytes?: number;
+}
+
+export interface GenerationAdjustment {
+	parameter: "size" | "resolution" | "quality";
+	requested: string;
+	resolved?: string;
+}
+
+export interface ResolvedGenerationParams {
+	size?: string;
+	resolution?: string;
+	quality?: string;
+	adjustments: GenerationAdjustment[];
+}
+
+// ── Capability Table ───────────────────────────────────────────────────────
+// Sources: OpenAI image-generation guide, APIMart and laozhang docs (2026-10-26).
+const GPT_IMAGE_25: GenerationCapabilities = {
+	backends: ["sync", "async-task"],
+	pixelSizes: ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"],
+	qualities: ["auto", "low", "medium", "high", "xhigh", "max"],
+	maxImages: 4, maxReferences: 16,
+	note: "OpenAI Images API；自定义像素尺寸，超过 2560×1440 总像素为实验性输出；按实际 token 计费",
+};
+
+export function isGptImage25(modelId: string): boolean {
+	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare";
+}
+
+export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
+	"gpt-image-2.5-sunburst": { ...GPT_IMAGE_25, note: `高质量与精确编辑 · ${GPT_IMAGE_25.note}` },
+	"gpt-image-2.5-flare": { ...GPT_IMAGE_25, note: `快速日常生图 · ${GPT_IMAGE_25.note}` },
+	"gpt-image-2": {
+		backends: ["async-task"], maxImages: 1, maxReferences: 15,
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
+		resolutions: ["1k", "2k", "4k"],
+		qualities: [],
+	},
+	"gpt-image-2-official": {
+		backends: ["async-task"], maxImages: 4, maxReferences: 16,
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
+		resolutions: ["1k", "2k", "4k"],
+		qualities: ["auto", "low", "medium", "high"],
+	},
+	"gpt-image-2-vip": {
+		note: "老张默认分组 VIP 线路 · size 按像素；供应商 2026-10-23 公告：成功率不稳定，短期内难以恢复",
+		backends: ["sync"],
+		pixelSizes: ["1024x1024", "2048x2048", "3840x2160"],
+		qualities: ["low", "medium", "high"],
+	},
+	"gemini-3.1-flash-image-preview": {
+		backends: ["async-task"], maxImages: 1, maxReferences: 14, maxReferenceBytes: 10 * 1024 * 1024,
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9", "1:4", "4:1", "1:8", "8:1"],
+		resolutions: ["0.5K", "1K", "2K", "4K"],
+		qualities: [],
+	},
+	"gemini-3.1-flash-lite-image": {
+		note: "仅 1K；本线路按实际 token 计费，与 Lite-ext 固定单张报价不同",
+		backends: ["async-task"], maxImages: 4, maxReferences: 14,
+		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "5:4", "4:5", "21:9"],
+		resolutions: ["1K"],
+		qualities: [],
+	},
+	"gemini-3-pro-image-preview": {
+		backends: ["async-task"], maxImages: 1, maxReferences: 14,
+		ratios: ["auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
+		resolutions: ["1K", "2K", "4K"],
+		qualities: [],
+	},
+};
+
+export function generationCapabilities(backend: GenerationBackend, modelId: string): GenerationCapabilities | undefined {
+	const cap = GEN_CAPABILITIES[modelId];
+	if (!cap || !cap.backends.includes(backend)) return undefined;
+	return isGptImage25(modelId) && backend === "async-task"
+		? { ...cap, pixelSizes: undefined, ratios: GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
+		: cap;
+}
+
+function matchingCapabilityValue(value: string, supported: readonly string[] | undefined): string | undefined {
+	return supported?.find((candidate) => candidate === value || candidate.toLowerCase() === value.toLowerCase());
+}
+
+export function resolveGenParams(
+	modelId: string,
+	configSize: string | undefined,
+	configResolution: string | undefined,
+	configQuality: string | undefined,
+	optsSize?: string,
+	optsResolution?: string,
+	optsQuality?: string,
+	backend: GenerationBackend = "async-task",
+): ResolvedGenerationParams {
+	let size = configSize ?? optsSize;
+	let resolution = configResolution ?? optsResolution;
+	let quality = configQuality ?? optsQuality;
+	const adjustments: GenerationAdjustment[] = [];
+	const cap = generationCapabilities(backend, modelId);
+	if (!cap) return { size, resolution, quality, adjustments };
+
+	if (size) {
+		// A model switch can leave a ratio default inherited from the async backend.
+		if (backend === "sync" && isGptImage25(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
+			adjustments.push({ parameter: "size", requested: size, resolved: "auto" });
+			size = "auto";
+		}
+		const supported = cap.ratios ?? cap.pixelSizes;
+		const matched = matchingCapabilityValue(size, supported);
+		if (matched) {
+			size = matched;
+		} else if (["gpt-image-2", "gpt-image-2-official"].includes(modelId) && /^\d+x\d+$/.test(size)) {
+			const [width, height] = size.split("x").map(Number);
+			if (!width || !height || Math.max(width, height) > 3840 || width * height > 8294400) throw new Error("GPT Image 2 pixel size exceeds the provider bounds.");
+		} else if (isGptImage25(modelId)) {
+			const dimensions = /^(\d+)x(\d+)$/.exec(size);
+			const width = Number(dimensions?.[1]);
+			const height = Number(dimensions?.[2]);
+			if (!dimensions || width % 16 !== 0 || height % 16 !== 0
+				|| Math.max(width, height) > 3840 || Math.min(width, height) <= 0
+				|| Math.max(width, height) / Math.min(width, height) > 3
+				|| width * height < 655360 || width * height > 8294400) {
+				throw new Error("GPT Image 2.5 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
+			}
+		} else {
+			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];
+			adjustments.push(fallback
+				? { parameter: "size", requested: size, resolved: fallback }
+				: { parameter: "size", requested: size });
+			size = fallback;
+		}
+	}
+	if (resolution) {
+		const matched = matchingCapabilityValue(resolution, cap.resolutions);
+		if (matched) {
+			resolution = matched;
+		} else {
+			const fallback = cap.resolutions?.[0];
+			adjustments.push(fallback
+				? { parameter: "resolution", requested: resolution, resolved: fallback }
+				: { parameter: "resolution", requested: resolution });
+			resolution = fallback;
+		}
+	}
+	if (quality) {
+		const matched = matchingCapabilityValue(quality, cap.qualities);
+		if (matched) {
+			quality = matched;
+		} else {
+			adjustments.push({ parameter: "quality", requested: quality });
+			quality = undefined;
+		}
+	}
+	return { size, resolution, quality, adjustments };
+}
+
+// ── Paths & Config ─────────────────────────────────────────────────────────
+
+export const DEFAULT_OUTPUT_DIR = "~/Downloads/pi-generated/Pictures";
+export const MAX_GEN_CALLS_PER_TURN = 5;
+
+export function expandLeadingTilde(p: string): string {
+	if (p === "~") return homedir();
+	if (p.startsWith("~/") || p.startsWith("~\\")) return join(homedir(), p.slice(2));
+	return p;
+}
+
+export function getAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR
+		? expandLeadingTilde(process.env.PI_CODING_AGENT_DIR)
+		: join(homedir(), ".pi", "agent");
+}
+
+function readJsonSafe<T = Record<string, unknown>>(path: string): T {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as T;
+	} catch {
+		return {} as T;
+	}
+}
+
+/**
+ * Load effective image generation configuration from:
+ * 1. Global image-generation.json (~/.pi/agent/image-generation.json)
+ * 2. Global multimodal-proxy.json, with the shared file taking precedence for genEnabled
+ * 3. Project-scoped override (<cwd>/.pi/image-generation.json or <cwd>/.pi/multimodal-proxy.json)
+ * 4. Session custom entry ("vision-proxy-config" or "image-generation-config")
+ */
+export function resolveEffectiveConfig(
+	entries: unknown[],
+	cwd: string,
+	agentDir = getAgentDir(),
+): EffectiveGenConfig {
+	const localPath = join(agentDir, "image-generation.local.json");
+	let proxyUrl: string | undefined;
+	if (existsSync(localPath)) {
+		let local: unknown;
+		try { local = JSON.parse(readFileSync(localPath, "utf8")); }
+		catch { throw new Error("Cannot read valid image-generation.local.json."); }
+		const value = (local as { proxyUrl?: unknown } | null)?.proxyUrl;
+		if (value !== undefined) {
+			try {
+				if (typeof value !== "string") throw new Error();
+				const url = new URL(value);
+				if (!["http:", "https:"].includes(url.protocol) || url.pathname !== "/" || url.search || url.hash) throw new Error();
+				proxyUrl = value;
+			} catch { throw new Error("proxyUrl in image-generation.local.json must be an HTTP(S) proxy URL without a path, query or fragment."); }
+		}
+	}
+	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
+	const globalLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.json"));
+	const sharedLegacyFile = readJsonSafe<Record<string, unknown>>(join(agentDir, "multimodal-proxy.shared.json"));
+
+	// Project overrides
+	const projectGenFile = readJsonSafe<GenConfigFile>(join(cwd, ".pi", "image-generation.json"));
+	const projectLegacyFile = readJsonSafe<Record<string, unknown>>(join(cwd, ".pi", "multimodal-proxy.json"));
+
+	const sessionCfg = generationSessionConfig(entries);
+
+	// Providers pool
+	const providers: Record<string, GenProviderConfig> = {
+		...(globalGenFile.providers ?? {}),
+		...(projectGenFile.providers ?? {}),
+	};
+
+	// Output dir resolution (project > global > default)
+	const rawOutputDir =
+		(typeof projectGenFile.outputDir === "string" && projectGenFile.outputDir.trim()) ||
+		(typeof projectLegacyFile.outputDir === "string" && projectLegacyFile.outputDir.trim()) ||
+		(typeof globalGenFile.outputDir === "string" && globalGenFile.outputDir.trim()) ||
+		DEFAULT_OUTPUT_DIR;
+	const outputDir = resolve(cwd, expandLeadingTilde(rawOutputDir));
+
+	// Model & Provider resolution
+	const genProvider = (sessionCfg.genProvider as string)
+		?? projectGenFile.defaultProvider
+		?? (projectLegacyFile.genProvider as string)
+		?? globalGenFile.defaultProvider
+		?? (globalLegacyFile.genProvider as string);
+
+	const genModelId = (sessionCfg.genModelId as string)
+		?? projectGenFile.defaultModelId
+		?? (projectLegacyFile.genModelId as string)
+		?? globalGenFile.defaultModelId
+		?? (globalLegacyFile.genModelId as string);
+
+	// APIMart uses its task protocol even when the model also has a native sync API.
+	let genBackend = genProvider === "apimart" ? "async-task" : (sessionCfg.genBackend as GenerationBackend);
+	if (!genBackend && genModelId && GEN_CAPABILITIES[genModelId]?.backends?.length) {
+		genBackend = GEN_CAPABILITIES[genModelId].backends[0];
+	}
+	if (!genBackend) {
+		genBackend = globalGenFile.defaultBackend
+			?? (globalLegacyFile.genBackend as GenerationBackend);
+	}
+
+	if ((genBackend as string) === "apimart") genBackend = "async-task";
+	if ((genBackend as string) === "registry") genBackend = "sync";
+	if (!genBackend) {
+		genBackend = genProvider === "apimart" ? "async-task" : "sync";
+	}
+
+	// Switch state: session > shared default > local default > off.
+	const defaultGenEnabled = projectLegacyFile.genEnabled !== undefined ? projectLegacyFile.genEnabled
+		: sharedLegacyFile.genEnabled !== undefined ? sharedLegacyFile.genEnabled : globalLegacyFile.genEnabled;
+	let genEnabled: "on" | "off" = "off";
+	if (sessionCfg.genEnabled === "on" || sessionCfg.genEnabled === "off") {
+		genEnabled = sessionCfg.genEnabled;
+	} else if (defaultGenEnabled === "on") {
+		genEnabled = "on";
+	}
+
+	// Size, resolution, quality
+	const unsets = Array.isArray(sessionCfg.genOptionsUnset) ? (sessionCfg.genOptionsUnset as string[]) : [];
+	const genSize = unsets.includes("size")
+		? undefined
+		: (sessionCfg.genSize as string) ?? (projectLegacyFile.genSize as string) ?? (globalLegacyFile.genSize as string);
+	const genResolution = unsets.includes("resolution")
+		? undefined
+		: (sessionCfg.genResolution as string) ?? (projectLegacyFile.genResolution as string) ?? (globalLegacyFile.genResolution as string);
+	const genQuality = unsets.includes("quality")
+		? undefined
+		: (sessionCfg.genQuality as EffectiveGenConfig["genQuality"]) ?? (projectLegacyFile.genQuality as any) ?? (globalLegacyFile.genQuality as any);
+	const parameterSources = Object.fromEntries((["size", "resolution", "quality"] as const).map((field) => {
+		const key = GEN_OPTION_KEYS[field];
+		return [field, unsets.includes(field) ? "tool" : sessionCfg[key] !== undefined ? "session"
+			: projectLegacyFile[key] !== undefined ? "project" : globalLegacyFile[key] !== undefined ? "global" : "tool"];
+	}));
+
+	return {
+		genEnabled,
+		genProvider,
+		genModelId,
+		genBackend,
+		genSize,
+		genResolution,
+		genQuality,
+		proxyUrl,
+		parameterSources,
+		taskDir: join(agentDir, "image-generation-tasks"),
+		outputDir,
+		outputDirGlobal: (typeof globalGenFile.outputDir === "string" && globalGenFile.outputDir.trim()) || DEFAULT_OUTPUT_DIR,
+		outputDirProject: (typeof projectGenFile.outputDir === "string" && projectGenFile.outputDir.trim())
+			|| (typeof projectLegacyFile.outputDir === "string" && projectLegacyFile.outputDir.trim()) || undefined,
+		providers,
+	};
+}
+
+export const GEN_OPTION_KEYS = { size: "genSize", resolution: "genResolution", quality: "genQuality" } as const;
+export type GenOptionField = keyof typeof GEN_OPTION_KEYS;
+export function readGenOptionUnsets(value: unknown): GenOptionField[] {
+	return Array.isArray(value) ? [...new Set(value.filter((field): field is GenOptionField => field === "size" || field === "resolution" || field === "quality"))] : [];
+}
+export function generationSessionConfig(entries: readonly unknown[]): Record<string, unknown> {
+	let config: Record<string, unknown> = {};
+	for (const value of entries) {
+		const entry = value as { type?: string; customType?: string; data?: unknown } | null;
+		if (entry?.type === "custom" && ["vision-proxy-config", "image-generation-config", "image-gen-config"].includes(entry.customType ?? "")
+			&& entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) config = { ...config, ...entry.data };
+	}
+	return config;
+}
+export function mergeSessionGenOptions(existing: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
+	const unset = new Set(readGenOptionUnsets(existing.genOptionsUnset));
+	for (const field of Object.keys(GEN_OPTION_KEYS) as GenOptionField[]) if (GEN_OPTION_KEYS[field] in next) unset.delete(field);
+	const merged = { ...existing, ...next };
+	if (unset.size) merged.genOptionsUnset = [...unset]; else delete merged.genOptionsUnset;
+	return merged;
+}
+export function clearSessionGenOptions(existing: Record<string, unknown>, fields: GenOptionField[]): Record<string, unknown> {
+	const next = { ...existing };
+	const unset = new Set(readGenOptionUnsets(existing.genOptionsUnset));
+	for (const field of fields) { delete next[GEN_OPTION_KEYS[field]]; unset.add(field); }
+	next.genOptionsUnset = [...unset];
+	return next;
+}
+export const OPENAI_IMAGE_MODELS = ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"];
+export function genProviderModels(provider: GenProviderConfig): string[] {
+	const models = (provider.models ?? []).map((model) => typeof model === "string" ? model : model.id ?? "").filter(Boolean);
+	try {
+		const url = new URL(provider.baseUrl);
+		if (url.origin === "https://api.openai.com" && url.pathname.replace(/\/$/, "") === "/v1") return [...new Set([...models, ...OPENAI_IMAGE_MODELS])];
+	} catch { /* Custom endpoints retain their configured model list. */ }
+	return models;
+}
+export function generationPanelCapabilities(provider?: string): Record<string, GenerationCapabilities> {
+	const backend: GenerationBackend = provider?.toLowerCase() === "apimart" ? "async-task" : "sync";
+	return Object.fromEntries(Object.keys(GEN_CAPABILITIES).map((model) => {
+		const cap = generationCapabilities(backend, model) ?? GEN_CAPABILITIES[model];
+		return [model, { ...cap, resolutions: cap.resolutions ?? [] }];
+	}));
+}
+export function projectGenerationConfigPath(projectDir: string): string {
+	const canonical = join(projectDir, ".pi", "image-generation.json");
+	const compatible = join(projectDir, ".pi", "multimodal-proxy.json");
+	const config = readJsonSafe<GenConfigFile>(canonical);
+	if (typeof config.outputDir === "string" && config.outputDir.trim()) return canonical;
+	return existsSync(compatible) ? compatible : existsSync(canonical) ? canonical : compatible;
+}

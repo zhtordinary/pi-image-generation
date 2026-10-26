@@ -1,10 +1,41 @@
 # pi-image-generation
 
-Standalone image generation extension for Pi and Pi-Web Reader.
+独立生图核心与 Pi / Pi-Web Reader 适配包。核心可在不启动 Reader、不加载 Pi SDK 的 Node 环境中调用；Pi 扩展提供工具、会话引用和展示，Reader 使用版本化配置契约。
+
+## 核心接口与归属
+
+| 文件 | 职责 |
+| --- | --- |
+| `core.ts` | 上传参考图、生成、原任务查询与结果保存；公开 `generateWithAsyncTask`、`generateWithSync`、`recoverGenerationTask` |
+| `config.ts` | 模型能力、参数优先级与来源、配置解析；公开配置契约版本 1 |
+| `tasks.ts` | 设备本地任务记录、原子保存、并发互斥与终止进程的锁恢复 |
+| `billing.ts` | 供应商费用核实、稳定事件和账单合并 |
+| `extensions/index.ts` | Pi 工具、参考图上下文、宿主生命周期和会话投影 |
+
+包导出 `./core`、`./config`、`./tasks`，调用方传入配置、项目归属和取消信号。`requestKey` 可绑定一次已准入的请求：同一身份再次调用时恢复原任务，输入变化时拒绝复用，提交结果未知时禁止补发。直接调用核心的调用方自行负责权限准入；Pi 工具和命令均执行生图开关检查。现有配置仍由原目录维护，不新增配置中心或常驻服务。
+
+Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置契约，统一读取模型能力、参数来源及项目/会话层级；Reader 不维护另一份能力表。包契约不兼容时明确失败，不静默替代规则。包代码独立更新；已有 Pi 扩展实例的激活仍需明确重载授权。
+
+## 持久任务与原结果恢复
+
+- APIMart 异步任务保存在本机 `<agentDir>/image-generation-tasks/`，默认是 `~/.pi/agent/image-generation-tasks/`。任务记录不放入共享源码或三机同步目录；目录权限 700，记录权限 600。
+- 记录保存本机任务 ID、供应商任务 ID、原始端点与模型、项目/会话归属、实际参数及来源、输出位置、图片校验和和稳定费用身份；不保存提示词、参考图内容或 API Key。结果 URL 可能带供应商签名，因此只保留在私有本机记录中，不进入工具摘要。
+- 前台默认等待预算为 5 分钟。预算结束返回 `pending`，不把供应商任务记作失败；原任务可以继续在供应商侧运行。单次状态 GET 超时 20 秒，下载超时 60 秒。网络错误保留可恢复任务，付费 POST 不自动重试。
+- `generation_task` 不带 `task_id` 时列出当前项目任务；`action=status` 查询一次原任务；`action=recover` 查询并保存已完成结果。两种动作均不提交新的生图请求。当前会话费用记录中的历史 APIMart 任务 ID 也可显式导入恢复，保持原费用事件身份。
+- 下载失败只需恢复取图。已保存结果重复恢复时复用同一文件；文件被用户修改时拒绝覆盖。任务处理有本机跨进程互斥，进程退出后可由新调用方恢复；项目间不互相读取任务，同项目显式跨会话取图保留原 owner，不转移账单归属。
+- `submitting` / `submission_unknown` 表示付费提交结果尚无法确认，必须核实供应商原请求，不能盲目补发。同步 Images API 没有可查询的供应商任务 ID；连接丢失时仍按未知消费处理，不伪造恢复成功。
+- 活动会话的有界维护可查询、取图并补齐费用；会话切换、关闭或重载释放适配层自己的定时器与查询。所有宿主进程退出后，本地自动取图暂停，下次所属会话启动或显式调用核心/工具时接续，不承诺无人值守常驻执行。
+
+## 参数解释
+
+模型和开关支持明确的项目、会话范围。尺寸、分辨率与质量遵循会话覆盖 > 项目设置 > 全局设置 > 工具参数；会话 `genOptionsUnset` 让指定字段跟随工具请求。未指定的最终选项由供应商决定。
+
+`generate_image` 在提交前通过工具进度报告最终参数、来源及能力归一化；结果的 `details.effectiveParams` 和任务记录保存同一份解释。Reader 设置 API 返回 `parameterSources`，无需在前端重算优先级。原任务恢复使用提交时冻结的端点、模型和输出目录；当前配置更换端点时拒绝把凭据发给不同地址。
 
 ## Features
 
 - **`generate_image` Agent Tool**: Text-to-image, photo redraws, style transfer, and reference-guided editing through the configured image model. Explicit image-producing Skill requests use this tool; prompt-only, analysis-only, and planning-only requests remain text-only.
+- **`generation_task` Agent Tool**: Inspect and recover an original asynchronous task without another paid generation request.
 - **`/imagine <prompt>` Command**: CLI command to quickly generate images to the output directory.
 - **`/image-gen on|off` Command**: Session switch for image generation.
 - **Dual Protocols**:
@@ -13,7 +44,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - **Reader Integration**:
   - Full seamless backward compatibility with Pi-Web Reader's `/api/image-gen` endpoint.
   - Honors `vision-proxy-config` and `image-generation-config` session entries.
-  - Generation switch precedence: session override > `multimodal-proxy.shared.json` > `multimodal-proxy.json` > off.
+  - Generation switch precedence: session override > project setting > `multimodal-proxy.shared.json` > `multimodal-proxy.json` > off.
   - Supports project-scoped output directory overrides (`<cwd>/.pi/image-generation.json` / `<cwd>/.pi/multimodal-proxy.json`).
   - Reads providers from `~/.pi/agent/image-generation.json`.
 - **Generation References**: Attachments and explicit `@local-image` paths are available to `auto_current`, `all_current`, and `selected_current`; attachments come first, followed by paths in user-text order. Quote paths containing spaces as `@"Pictures/travel photo.png"`. Skill-body examples and bare paths are not auto-captured; explicit `image_urls` remains available. Selected local files are read only when `generate_image` runs and must be PNG/JPEG/WebP/GIF/BMP files up to 50 MB. Missing or invalid requested references fail instead of silently becoming text-to-image.
@@ -51,7 +82,7 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 - `image-generation-usage` 的 version 2 在稳定 usageEvent 上保存 `billing`，包括状态、USD 金额、原始 credits/quota、任务/请求 ID、toolCallId 和请求参数。后续确认不增加第二笔费用，多任务提交逐项登记；下载失败和超时不抹掉供应商消耗。
 - APIMart 从原任务查询的终态保存 `cost` 与 `credits_cost`。10 credits = 1 USD；缺字段、未完成或单位矛盾保持待确认，明确的零值才是零费用。
 - 老张仅对官方 HTTPS 域名用服务端 `PI_IMAGE_GEN_LAOZHANG_ACCESS_TOKEN` 查询 `/api/log/self`。该系统令牌不同于生图 Key，不写同步配置、前端、工具结果或日志。只有响应标识与日志 request_id、模型、消费类型精确匹配且分页完整时，按 `quota / 500000` 确认 USD。缺少权限或标识不猜配，也不阻止图片交付。
-- 对账首次延迟 2 秒，之后每 30 秒最多 20 轮，每轮最多 20 条，单次 GET 超时 8 秒；会话启动恢复 24 小时内的未确认记录。新显式生图重置查询预算；会话切换/关闭/重载取消自有定时器与查询，落盘前核对 owner，旧响应不能写进替换后的会话。
+- 宿主维护首次延迟 2 秒，之后每 30 秒最多 20 轮，每轮最多处理 20 个本会话持久任务和 20 条费用事件。任务恢复同时保存结果和费用；已完成任务的迟到扣款更新原任务记录。仅有费用事件的兼容对账单次 GET 超时 8 秒，会话启动恢复 24 小时内的未确认费用。新显式生图重置预算；会话切换/关闭/重载取消自有定时器与查询，写会话投影前核对 owner，旧响应不能写进替换后的会话。
 - 对账只查询原请求，不自动重发付费生成；高权限凭据的设置、既有进程环境加载及真实付费请求需分别授权验收。Reader 模型设置展示的当前公开报价不参与历史扣费计算。
 
 离线验证（不调用付费 API，测试使用独立临时 agent 配置）：
@@ -60,4 +91,4 @@ Standalone image generation extension for Pi and Pi-Web Reader.
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `stage-errors-2`。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-1`。

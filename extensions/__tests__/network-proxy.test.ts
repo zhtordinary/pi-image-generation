@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateWithAsyncTask, generateWithSync, resolveEffectiveConfig } from "../internal.ts";
+import { generateWithAsyncTask, generateWithSync, resolveEffectiveConfig } from "../../core.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pi-image-network-"));
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;

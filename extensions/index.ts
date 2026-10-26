@@ -20,13 +20,18 @@ import {
 	type GenerationAction,
 	type GenerationReferenceMode,
 	type GenerationReference,
-} from "./internal.ts";
+	GenerationPendingError, generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationRequestParams, generationSessionConfig,
+	type GenerationTask, type GenerationOwner,
+} from "../core.ts";
 
-import { latestGenerationReceipts } from "./billing.ts";
+import { latestGenerationReceipts } from "../billing.ts";
+import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
 
-const RUNTIME_REVISION = "stage-errors-2";
+const RUNTIME_REVISION = "independent-tasks-1";
 
 interface SessionImageState {
+	scopeId: string;
 	currentTurnReferences: GenerationReference[];
 	recentTurnReferences: GenerationReference[];
 	genCallCount: number;
@@ -43,6 +48,7 @@ export default function activate(pi: any) {
 		let state = sessionStates.get(ctx.sessionManager);
 		if (!state) {
 			state = {
+				scopeId: randomUUID(),
 				currentTurnReferences: [],
 				recentTurnReferences: [],
 				genCallCount: 0,
@@ -62,16 +68,30 @@ export default function activate(pi: any) {
 		if (billingState) billingState.billingTimer = undefined;
 		billingOwner = undefined;
 	}
-	function scheduleBilling(ctx: ExtensionContext) {
+	async function sessionOwner(ctx: ExtensionContext): Promise<GenerationOwner> {
+		return { project: await realpath(ctx.cwd), sessionId: ctx.sessionManager.getSessionId?.() ?? getSessionState(ctx).scopeId };
+	}
+	function taskSummary(task: GenerationTask) {
+		return { id: task.id, state: task.state, provider: task.provider, model: task.model, owner: task.owner,
+			params: task.params, upstreamTaskIds: task.tasks.map((item) => item.id),
+			files: task.images.filter((image) => image.sha256).map((image) => image.file),
+			billing: task.tasks.map((item) => ({ id: item.receiptId, ...item.billing })) };
+	}
+	async function scheduleBilling(ctx: ExtensionContext) {
 		if (billingStopped || (billingOwner && billingOwner !== ctx.sessionManager)) return;
 		const state = getSessionState(ctx);
 		if (state.billingTimer || (state.billingPasses ?? 0) >= 20) return;
+		const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
+		const owner = await sessionOwner(ctx);
+		const jobs = (await generationTaskStore(config).list(owner)).filter((task) => task.owner?.sessionId === owner.sessionId
+			&& (["pending", "ready"].includes(task.state) || task.tasks.some((item) => item.billing.status === "pending"))).slice(-20);
 		const pending = latestGenerationReceipts(ctx.sessionManager.getEntries()).filter((receipt) => {
 			const b = receipt.billing!;
 			return b.status !== "confirmed" && Date.now() - b.startedAt < 24 * 60 * 60 * 1000
+				&& !jobs.some((task) => task.tasks.some((item) => item.id === b.taskId))
 				&& (b.source === "apimart-task" || (b.source === "laozhang-log" && b.requestId && process.env.PI_IMAGE_GEN_LAOZHANG_ACCESS_TOKEN));
 		}).slice(-20);
-		if (pending.length === 0) return;
+		if (billingStopped || (billingOwner && billingOwner !== ctx.sessionManager) || state.billingTimer || (!jobs.length && !pending.length)) return;
 		billingOwner = ctx.sessionManager;
 		billingState = state;
 		if (!state.billingAbort || state.billingAbort.signal.aborted) state.billingAbort = new AbortController();
@@ -79,7 +99,18 @@ export default function activate(pi: any) {
 		state.billingTimer = setTimeout(async () => {
 			state.billingPasses = (state.billingPasses ?? 0) + 1;
 			try {
-				const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
+				for (const task of jobs) {
+					if (signal.aborted || billingOwner !== ctx.sessionManager) return;
+					try {
+						const next = await recoverGenerationTask(config, task.id, { owner, onUsage: (usage, billing, id) => {
+							if (!signal.aborted && billingOwner === ctx.sessionManager) recordGenerationUsage(pi.appendEntry,
+								{ ...config, genProvider: task.provider, genModelId: task.model }, usage, billing, id);
+						} }, signal);
+						if (!signal.aborted && billingOwner === ctx.sessionManager && JSON.stringify(taskSummary(next)) !== JSON.stringify(taskSummary(task))) {
+							pi.appendEntry("image-generation-task", taskSummary(next));
+						}
+					} catch { /* The persisted task remains available for explicit recovery. */ }
+				}
 				for (const receipt of pending) {
 					if (signal.aborted || billingOwner !== ctx.sessionManager) return;
 					const next = await reconcileGenerationReceipt(receipt, config, signal);
@@ -87,14 +118,14 @@ export default function activate(pi: any) {
 					if (JSON.stringify(next) !== JSON.stringify(receipt)) recordGenerationUsage(pi.appendEntry,
 						{ ...config, genProvider: next.provider, genModelId: next.model }, next.usage, next.billing, next.id);
 				}
-			} catch { /* Ledger availability does not affect generation or the model turn. */ } finally {
+			} finally {
 				if (state.billingAbort?.signal === signal) state.billingTimer = undefined;
-				if (!signal.aborted && billingOwner === ctx.sessionManager) scheduleBilling(ctx);
+				if (!signal.aborted && billingOwner === ctx.sessionManager) void scheduleBilling(ctx).catch(() => undefined);
 			}
 		}, (state.billingPasses ?? 0) === 0 ? 2_000 : 30_000);
 		state.billingTimer.unref?.();
 	}
-	pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
+	pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
 		stopBilling();
 		billingStopped = false;
 		if (ctx?.sessionManager) {
@@ -103,7 +134,7 @@ export default function activate(pi: any) {
 			state.billingPasses = 0;
 			billingOwner = ctx.sessionManager;
 			billingState = state;
-			scheduleBilling(ctx);
+			await scheduleBilling(ctx);
 		}
 		pi.appendEntry("image-generation-runtime", {
 			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
@@ -183,7 +214,7 @@ export default function activate(pi: any) {
 			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
-			"If generation times out or disconnects, do not resubmit automatically: the provider may already have charged it. Reconciliation only queries the original request; ask before a new paid attempt.",
+			"A pending response means only that foreground waiting ended. Use generation_task to inspect or recover the original task; do not submit another paid image. A successful recovery returns saved images without regenerating them.",
 			"When providing filename, use a short human-readable label in the user's language; Chinese and other Unicode labels are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp and a numeric collision suffix only when needed.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
@@ -280,6 +311,17 @@ export default function activate(pi: any) {
 
 			state.billingPasses = 0;
 			const recorder = generationUsageRecorder(pi.appendEntry, config, _toolCallId);
+			const owner = await sessionOwner(extCtx);
+			let currentTask: GenerationTask | undefined;
+			let effectiveParams: ReturnType<typeof generationRequestParams> | undefined;
+			const execution = {
+				owner, requestKey: `${owner.sessionId}:${_toolCallId}`,
+				onTask: (task: GenerationTask) => { currentTask = task; },
+				onParams: (value: ReturnType<typeof generationRequestParams>) => {
+					effectiveParams = value;
+					_onUpdate?.({ content: [{ type: "text", text: `Image request parameters: ${JSON.stringify(value)}` }], details: { effectiveParams: value } });
+				},
+			};
 			try {
 				const explicitRefs = Array.isArray(params.image_urls) ? params.image_urls : [];
 				const action = params.action as GenerationAction | undefined;
@@ -319,6 +361,7 @@ export default function activate(pi: any) {
 					files = await generateWithAsyncTask(
 						config,
 						{
+							...execution,
 							prompt: params.prompt,
 							size: params.size,
 							resolution: params.resolution,
@@ -337,6 +380,7 @@ export default function activate(pi: any) {
 					files = await generateWithSync(
 						config,
 						{
+							...execution,
 							prompt: params.prompt,
 							size: params.size,
 							quality: params.quality,
@@ -362,18 +406,60 @@ export default function activate(pi: any) {
 						type: "text" as const,
 						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`,
 					}, ...inlineImages],
-					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
+					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, effectiveParams, task: currentTask ? taskSummary(currentTask) : undefined, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 				};
 			} catch (err) {
+				if (err instanceof GenerationPendingError) return {
+					content: [{ type: "text" as const, text: err.message }],
+					details: { task: taskSummary(err.task), effectiveParams, imageGeneration: [...recorder.receipts.values()] },
+				};
 				return {
 					isError: true,
-					details: { imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
+					details: { task: currentTask ? taskSummary(currentTask) : undefined, effectiveParams, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 					content: [{
 						type: "text" as const,
 						text: `Error during image generation: ${generationErrorMessage(err)}`,
 					}],
 				};
-			} finally { scheduleBilling(extCtx); }
+			} finally { await scheduleBilling(extCtx).catch(() => undefined); }
+		},
+	});
+
+	pi.registerTool({
+		name: "generation_task", label: "generation_task",
+		description: "List this project's image tasks, query an original task, or recover its saved images without a paid generation request. Omit task_id to list. action=status performs at most one provider status query; action=recover also saves completed images. A pending task is not a failed generation. Never use generate_image to retry a pending task.",
+		parameters: Type.Object({
+			task_id: Type.Optional(Type.String({ description: "Local task ID or an upstream task ID recorded in the current project/session." })),
+			action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("recover")], { default: "status" })),
+		}),
+		execute: async (_callId: string, params: any, _signal: any, _update: any, ctx: ExtensionContext) => {
+			const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
+			const owner = await sessionOwner(ctx);
+			try {
+				const tasks = await generationTaskStore(config).list(owner);
+				if (!params.task_id) return { content: [{ type: "text" as const, text: JSON.stringify(tasks.map(taskSummary)) }], details: { tasks: tasks.map(taskSummary) } };
+				let task = tasks.find((item) => item.id === params.task_id || item.tasks.some((request) => request.id === params.task_id));
+				if (!task) {
+					const receipt = latestGenerationReceipts(ctx.sessionManager.getEntries()).find((item) => item.billing?.taskId === params.task_id);
+					if (!receipt) throw new Error("Image task was not found in the current project or session.");
+					task = await importGenerationReceipt(config, receipt, owner);
+				}
+				const original = task;
+				const next = await recoverGenerationTask(config, task.id, { owner, download: params.action === "recover", onUsage: (usage, billing, id) => {
+					if (original.owner?.sessionId === owner.sessionId) recordGenerationUsage(pi.appendEntry,
+						{ ...config, genProvider: original.provider, genModelId: original.model }, usage, billing, id);
+				} }, ctx.signal);
+				const summary = taskSummary(next);
+				if (params.action !== "recover" || next.state !== "saved") return {
+					content: [{ type: "text" as const, text: JSON.stringify(summary) }], details: { task: summary },
+				};
+				const files = next.images.slice(0, next.count).map((image) => image.file!);
+				const images = await Promise.all(files.map(readGeneratedImageContent));
+				getSessionState(ctx).pendingGeneratedFiles = files;
+				return { content: [{ type: "text" as const, text: `Recovered ${files.length} image(s) from the original task without regenerating:\n${files.map((file) => `![${basename(file)}](${file})`).join("\n")}` }, ...images], details: { files, task: summary } };
+			} catch (error) {
+				return { isError: true, content: [{ type: "text" as const, text: generationErrorMessage(error) }], details: undefined };
+			}
 		},
 	});
 
@@ -399,14 +485,14 @@ export default function activate(pi: any) {
 				const { onUsage } = generationUsageRecorder(pi.appendEntry, config);
 				let files: string[];
 				if (config.genBackend === "async-task") {
-					files = await generateWithAsyncTask(config, { prompt, onUsage }, cmdCtx.signal);
+					files = await generateWithAsyncTask(config, { prompt, onUsage, owner: await sessionOwner(cmdCtx) }, cmdCtx.signal);
 				} else {
 					files = await generateWithSync(config, { prompt, onUsage }, cmdCtx.signal);
 				}
 				cmdCtx.ui.notify(`Image saved: ${files.join(", ")}`, "info");
 			} catch (err) {
 				cmdCtx.ui.notify(`Generation failed: ${generationErrorMessage(err)}`, "error");
-			} finally { scheduleBilling(cmdCtx); }
+			} finally { await scheduleBilling(cmdCtx).catch(() => undefined); }
 		},
 	});
 
@@ -419,7 +505,7 @@ export default function activate(pi: any) {
 			const config = resolveEffectiveConfig(entries, cmdCtx.cwd);
 
 			if (sub === "on" || sub === "off") {
-				pi.appendEntry("image-generation-config", { genEnabled: sub });
+				pi.appendEntry("image-generation-config", { ...generationSessionConfig(entries), genEnabled: sub });
 				cmdCtx.ui.notify(`Image generation turned ${sub.toUpperCase()} for this session.`, "info");
 				return;
 			}
