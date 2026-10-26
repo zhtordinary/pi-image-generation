@@ -427,13 +427,45 @@ export async function localImageToDataUri(filePath: string, cwd: string): Promis
 	return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
-export async function saveImageBytes(dir: string, prefix: string, bytes: Uint8Array, ext: string): Promise<string> {
+function readableFilenameLabel(prefix: string): string {
+	const label = Array.from(prefix.normalize("NFKC").trim()
+		.replace(/[^\p{L}\p{N}]+/gu, "-")
+		.replace(/^-+|-+$/g, ""))
+		.slice(0, 80)
+		.join("");
+	return label || "generated-image";
+}
+
+function padTimePart(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+export function imageFilenameStem(prefix: string, at = new Date()): string {
+	const timestamp = [
+		at.getFullYear(),
+		padTimePart(at.getMonth() + 1),
+		padTimePart(at.getDate()),
+	].join("-") + "_" + [
+		padTimePart(at.getHours()),
+		padTimePart(at.getMinutes()),
+		padTimePart(at.getSeconds()),
+	].join("-");
+	return `${readableFilenameLabel(prefix)}_${timestamp}`;
+}
+
+export async function saveImageBytes(dir: string, prefix: string, bytes: Uint8Array, ext: string, at = new Date()): Promise<string> {
 	await mkdir(dir, { recursive: true });
-	const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
-	const filename = `${cleanPrefix}-${Date.now()}${ext}`;
-	const fullPath = join(dir, filename);
-	await writeFile(fullPath, bytes);
-	return fullPath;
+	const stem = imageFilenameStem(prefix, at);
+	for (let index = 1; ; index++) {
+		const suffix = index === 1 ? "" : `-${index}`;
+		const fullPath = join(dir, `${stem}${suffix}${ext}`);
+		try {
+			await writeFile(fullPath, bytes, { flag: "wx" });
+			return fullPath;
+		} catch (error) {
+			if ((error as { code?: string }).code !== "EEXIST") throw error;
+		}
+	}
 }
 
 export async function downloadToFile(url: string, dir: string, prefix: string, signal?: AbortSignal, proxyUrl?: string): Promise<string> {
@@ -759,7 +791,7 @@ export async function generateWithAsyncTask(
 		}
 		if (!completed) throw new Error("APIMart task " + context.taskId + " timed out; billing is pending. Do not resubmit automatically.");
 	}
-	const prefix = opts.filename ?? `apimart-${config.genModelId}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+	const prefix = opts.filename ?? "generated-image";
 	const out: string[] = [];
 	for (const u of urls.slice(0, opts.n ?? 1)) {
 		out.push(await downloadToFile(u, config.outputDir, prefix, signal, config.proxyUrl));
@@ -843,7 +875,7 @@ export async function generateWithSync(
 			body: form,
 			signal,
 		}, "edit", config.proxyUrl).catch(unobservedRequest);
-		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edit", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "edited-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
 	}
 
 	const payload: Record<string, unknown> = {
@@ -863,7 +895,7 @@ export async function generateWithSync(
 		body: JSON.stringify(payload),
 		signal,
 	}, "generation", config.proxyUrl).catch(unobservedRequest);
-	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "gen", opts.onUsage, signal, config.proxyUrl, readBilling(res));
+	return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "generated-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
 }
 
 async function parseOpenAiGenResponse(res: Response, count: number, dir: string, prefix: string,

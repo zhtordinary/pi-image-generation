@@ -2,18 +2,20 @@ import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
 	extForMime,
 	generateWithAsyncTask,
 	generateWithSync,
 	generationCapabilities,
+	imageFilenameStem,
 	mimeForExt,
 	normalizeImageGenerationUsage,
 	recordGenerationUsage,
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
 	resolveGenParams,
+	saveImageBytes,
 	sniffImageExt,
 } from "../internal.ts";
 
@@ -25,6 +27,27 @@ after(async () => {
 	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 	await rm(agentDir, { recursive: true, force: true });
+});
+
+describe("image output filenames", () => {
+	const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+	const at = new Date("2026-10-26T12:34:56");
+
+	it("keeps readable Unicode labels and uses a human-readable timestamp", async (t) => {
+		const outputDir = await mkdtemp(join(tmpdir(), "pi-image-filename-"));
+		t.after(() => rm(outputDir, { recursive: true, force: true }));
+		const file = await saveImageBytes(outputDir, "圣家堂 旅行地图叠加", png, ".png", at);
+		assert.equal(basename(file), "圣家堂-旅行地图叠加_2026-10-26_12-34-56.png");
+	});
+
+	it("uses a readable fallback and avoids overwriting the same timestamp", async (t) => {
+		const outputDir = await mkdtemp(join(tmpdir(), "pi-image-filename-"));
+		t.after(() => rm(outputDir, { recursive: true, force: true }));
+		const first = await saveImageBytes(outputDir, "!!!", png, ".png", at);
+		const second = await saveImageBytes(outputDir, "!!!", png, ".png", at);
+		assert.equal(basename(first), "generated-image_2026-10-26_12-34-56.png");
+		assert.equal(basename(second), "generated-image_2026-10-26_12-34-56-2.png");
+	});
 });
 
 describe("resolveGenParams", () => {

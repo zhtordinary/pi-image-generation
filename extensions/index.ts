@@ -22,7 +22,7 @@ import {
 
 import { latestGenerationReceipts } from "./billing.ts";
 
-const RUNTIME_REVISION = "actual-billing-1";
+const RUNTIME_REVISION = "readable-filenames-1";
 
 interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
@@ -104,7 +104,7 @@ export default function activate(pi: any) {
 			scheduleBilling(ctx);
 		}
 		pi.appendEntry("image-generation-runtime", {
-			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true,
+			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true,
 		});
 	});
 	pi.on("session_before_switch", stopBilling);
@@ -182,6 +182,7 @@ export default function activate(pi: any) {
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
 			"If generation times out or disconnects, do not resubmit automatically: the provider may already have charged it. Reconciliation only queries the original request; ask before a new paid attempt.",
+			"When providing filename, use a short human-readable label in the user's language; Chinese and other Unicode labels are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp and a numeric collision suffix only when needed.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
 		parameters: Type.Object({
@@ -229,7 +230,7 @@ export default function activate(pi: any) {
 				description:
 					"Explicit reference image(s): local file paths (absolute or relative to session cwd) or http(s) URLs. Do not combine with automatic reference selection.",
 			}), { maxItems: 16 })),
-			filename: Type.Optional(Type.String({ description: "Output filename prefix (no extension)" })),
+			filename: Type.Optional(Type.String({ description: "Short human-readable output label; Chinese and other Unicode are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp." })),
 		}),
 		execute: async (_toolCallId: string, params: any, _signal: any, _onUpdate: any, extCtx: ExtensionContext) => {
 			const entries = extCtx.sessionManager.getEntries();
