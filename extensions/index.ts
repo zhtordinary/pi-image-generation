@@ -24,7 +24,7 @@ import {
 
 import { latestGenerationReceipts } from "./billing.ts";
 
-const RUNTIME_REVISION = "stage-errors-1";
+const RUNTIME_REVISION = "stage-errors-2";
 
 interface SessionImageState {
 	currentTurnReferences: GenerationReference[];
