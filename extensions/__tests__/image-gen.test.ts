@@ -158,6 +158,18 @@ describe("APIMart GPT Image 2.5 protocol", () => {
 });
 
 describe("reference preparation", () => {
+	it("rejects an unsupported model version before preprocessing a large reference", async (t) => {
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		const oversizedJpeg = Buffer.alloc(REFERENCE_MAX_BYTES + 1).toString("base64");
+		await assert.rejects(
+			generateWithAsyncTask(config, { prompt: "fixture", version: "flare", imageUrls: [`data:image/jpeg;base64,${oversizedJpeg}`] }),
+			/Unsupported image model version/,
+		);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
 	it("fails closed when an oversized reference cannot be preprocessed", async (t) => {
 		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
 		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2",

@@ -104,6 +104,10 @@ function preparedReferenceKey(mimeType: string, base64: string): string {
 	return `${mimeType}|${createHash("sha256").update(base64).digest("hex")}`;
 }
 
+function preparedReferenceBytesKey(mimeType: string, bytes: Uint8Array): string {
+	return `${mimeType}|${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
 function rememberPreparedReference(key: string, value: string): void {
 	preparedReferences.delete(key);
 	preparedReferences.set(key, value);
@@ -632,11 +636,12 @@ export async function importGenerationReceipt(config: EffectiveGenConfig, receip
 export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }, signal?: AbortSignal): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
+	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
+	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
 	if (opts.imageUrls?.length) {
 		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
 	}
-	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
-	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
 	opts.onParams?.(params);
 	const store = generationTaskStore(config);
 	const id = generationTaskId(opts.requestKey);
@@ -730,15 +735,17 @@ export async function generateWithSync(
 ): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
+	validateGenerationLimits({ ...config, genBackend: "sync" }, opts);
+	const params = generationRequestParams({ ...config, genBackend: "sync" }, opts);
 	if (opts.imageUrls?.length) {
 		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
 	}
 	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
 	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
 
-	validateGenerationLimits({ ...config, genBackend: "sync" }, opts);
 	const startedAt = Date.now();
-	opts.onParams?.(generationRequestParams({ ...config, genBackend: "sync" }, opts));
+	opts.onParams?.(params);
 	const { size, quality } = resolveGenParams(
 		config.genModelId!,
 		config.genSize,
@@ -772,7 +779,6 @@ export async function generateWithSync(
 	};
 
 	if (config.genModelId?.startsWith("gemini-") && generationBillingProvider(prov.baseUrl) === "laozhang") {
-		const params = generationRequestParams({ ...config, genBackend: "sync" }, opts);
 		const parts: Record<string, unknown>[] = [{ text: opts.prompt }];
 		for (const ref of opts.imageUrls ?? []) {
 			let image = ref;
