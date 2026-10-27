@@ -20,6 +20,7 @@
     ]
   },
   "dependencies": {
+    "sharp": "0.34.5",
     "undici": "8.11.0"
   },
   "peerDependencies": {

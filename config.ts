@@ -33,6 +33,7 @@ export interface EffectiveGenConfig {
 	genSize?: string;
 	genResolution?: string;
 	genQuality?: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
+	genVersion?: "flare" | "sunburst";
 	proxyUrl?: string;
 	outputDir: string;
 	outputDirGlobal?: string;
@@ -53,6 +54,7 @@ export interface GenerationCapabilities {
 	pixelSizes?: readonly string[];
 	resolutions?: readonly string[];
 	qualities?: readonly string[];
+	versions?: readonly string[];
 	maxImages?: number;
 	maxReferences?: number;
 	maxReferenceBytes?: number;
@@ -65,6 +67,7 @@ export interface GenerationAdjustment {
 }
 
 export interface ResolvedGenerationParams {
+	version?: string;
 	size?: string;
 	resolution?: string;
 	quality?: string;
@@ -127,9 +130,54 @@ export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
 	},
 };
 
+// Model contracts contain no rates; public provider quotes own all prices.
+const STANDARD_IMAGE: GenerationCapabilities = {
+	backends: ["async-task"], maxImages: 1, maxReferences: 10, qualities: [],
+	ratios: ["auto", "1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "2:1", "1:2", "21:9"],
+	resolutions: ["1K", "2K", "4K"],
+};
+const NANO_21: GenerationCapabilities = { ...GEN_CAPABILITIES["gemini-3.1-flash-image-preview"],
+	backends: ["sync", "async-task"], resolutions: ["1K", "2K", "4K"], maxImages: 4, maxReferenceBytes: 20 * 1024 * 1024 };
+const FLUX_3: GenerationCapabilities = { ...STANDARD_IMAGE,
+	ratios: ["auto", "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21"],
+	resolutions: ["1k", "1.5k", "2k", "4k", "768sq"] };
+Object.assign(GEN_CAPABILITIES, {
+	"gpt-image-2.5-ext": { ...STANDARD_IMAGE, ratios: ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9"], versions: ["flare", "sunburst"], maxImages: 4, maxReferences: 16,
+		note: "按实际交付张数计费；Flare / Sunburst 由版本选择，不支持官转 quality 档位" },
+	"gemini-nano-banana-2.1": { ...NANO_21, note: "最新 Nano Banana 2.1；本线路按实际 token 计费" },
+	"gemini-nano-banana-2.1-ext": { ...NANO_21, backends: ["async-task"], maxImages: 1, note: "最新 Nano Banana 2.1；按分辨率、实际交付张数计费，不自动回退官转" },
+	"gemini-3.1-flash-lite-image-ext": { ...GEN_CAPABILITIES["gemini-3.1-flash-lite-image"], note: "低价按张线路；仅 1K，不自动回退官转" },
+	"gemini-3.1-flash-image-preview-official": { ...GEN_CAPABILITIES["gemini-3.1-flash-image-preview"], maxImages: 4, note: "按实际 token 计费" },
+	"gemini-3-pro-image-preview-official": { ...GEN_CAPABILITIES["gemini-3-pro-image-preview"], maxImages: 4, note: "按实际 token 计费" },
+	"flux-3-image-klein": FLUX_3,
+	"flux-3-image": FLUX_3,
+	"z-image-turbo": { ...STANDARD_IMAGE, ratios: ["1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3"], resolutions: ["1K", "2K"], maxReferences: 0 },
+	"seedream-5-0-flash": { ...STANDARD_IMAGE, resolutions: ["1K", "1.5K", "2K"], note: "公开报价与接入文档存在差异，实际扣费待核对；仅基础单图模式" },
+	"seedream-5-0-pro": { ...STANDARD_IMAGE, resolutions: ["1K", "1.5K", "2K"] },
+	"seedream-5-0-lite": { ...STANDARD_IMAGE, resolutions: ["2K", "3K", "4K"] },
+	"qwen-image-3.0": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"], maxImages: 4, maxReferences: 3 },
+	"qwen-image-3.0-pro": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"], maxImages: 4, maxReferences: 3 },
+	"hy-image-v3.5-preview": { ...STANDARD_IMAGE, maxReferences: 5 },
+	"mai-image-2.6": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"], maxReferences: 5, note: "按实际输入与图片输出 token 计费，预扣价不是固定单张价" },
+	"mai-image-2.6-flash": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"], maxReferences: 5, note: "低成本 Flash；按实际 token 计费" },
+	"grok-imagine-2.0-ext": { ...STANDARD_IMAGE, ratios: ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9"], resolutions: [], maxImages: 4, maxReferences: 0,
+		note: "基础文生图；公开报价与文档存在差异，实际扣费待核对" },
+	"grok-imagine-image-2.0": { ...STANDARD_IMAGE, resolutions: ["1k", "2k"], qualities: ["low", "medium"], maxImages: 4, maxReferences: 3 },
+	"wan2.7-image": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"] },
+	"wan2.7-image-pro": { ...STANDARD_IMAGE, note: "文生图最高 4K，参考图编辑最高 2K" },
+	"imagen-4.0-apimart": { ...STANDARD_IMAGE, ratios: ["16:9", "9:16"], resolutions: [], maxReferences: 0 },
+	"gemini-3.1-flash-image": { ...NANO_21, backends: ["sync"], resolutions: ["0.5K", "1K", "2K", "4K"] },
+	"gemini-3-pro-image": { ...GEN_CAPABILITIES["gemini-3-pro-image-preview"], backends: ["sync"] },
+	"gpt-image-2.5-web": { backends: ["sync"], pixelSizes: ["1024x1024", "1536x1024", "1024x1536"], qualities: [], maxImages: 1, maxReferences: 16,
+		note: "按次计费；不能指定 Flare / Sunburst，参数不同于 VIP 与官转" },
+	"gpt-image-2-web": { backends: ["sync"], pixelSizes: ["1024x1024", "1536x1024", "1024x1536"], qualities: [], maxImages: 1, maxReferences: 15 },
+});
+GEN_CAPABILITIES["gemini-3.1-flash-lite-image"].backends = ["sync", "async-task"];
+
 export function generationCapabilities(backend: GenerationBackend, modelId: string): GenerationCapabilities | undefined {
 	const cap = GEN_CAPABILITIES[modelId];
 	if (!cap || !cap.backends.includes(backend)) return undefined;
+	if (backend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
 	return isGptImage25(modelId) && backend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
@@ -338,7 +386,9 @@ export function resolveEffectiveConfig(
 	const genQuality = unsets.includes("quality")
 		? undefined
 		: (sessionCfg.genQuality as EffectiveGenConfig["genQuality"]) ?? (projectLegacyFile.genQuality as any) ?? (globalLegacyFile.genQuality as any);
-	const parameterSources = Object.fromEntries((["size", "resolution", "quality"] as const).map((field) => {
+	const genVersion = unsets.includes("version") ? undefined
+		: (sessionCfg.genVersion ?? projectLegacyFile.genVersion ?? globalLegacyFile.genVersion) as EffectiveGenConfig["genVersion"];
+	const parameterSources = Object.fromEntries((["size", "resolution", "quality", "version"] as const).map((field) => {
 		const key = GEN_OPTION_KEYS[field];
 		return [field, unsets.includes(field) ? "tool" : sessionCfg[key] !== undefined ? "session"
 			: projectLegacyFile[key] !== undefined ? "project" : globalLegacyFile[key] !== undefined ? "global" : "tool"];
@@ -352,6 +402,7 @@ export function resolveEffectiveConfig(
 		genSize,
 		genResolution,
 		genQuality,
+		genVersion,
 		proxyUrl,
 		parameterSources,
 		taskDir: join(agentDir, "image-generation-tasks"),
@@ -363,10 +414,10 @@ export function resolveEffectiveConfig(
 	};
 }
 
-export const GEN_OPTION_KEYS = { size: "genSize", resolution: "genResolution", quality: "genQuality" } as const;
+export const GEN_OPTION_KEYS = { size: "genSize", resolution: "genResolution", quality: "genQuality", version: "genVersion" } as const;
 export type GenOptionField = keyof typeof GEN_OPTION_KEYS;
 export function readGenOptionUnsets(value: unknown): GenOptionField[] {
-	return Array.isArray(value) ? [...new Set(value.filter((field): field is GenOptionField => field === "size" || field === "resolution" || field === "quality"))] : [];
+	return Array.isArray(value) ? [...new Set(value.filter((field): field is GenOptionField => field === "size" || field === "resolution" || field === "quality" || field === "version"))] : [];
 }
 export function generationSessionConfig(entries: readonly unknown[]): Record<string, unknown> {
 	let config: Record<string, unknown> = {};

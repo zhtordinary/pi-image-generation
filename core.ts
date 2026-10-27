@@ -86,6 +86,85 @@ export function dataUriToBytes(dataUri: string): { bytes: Uint8Array<ArrayBuffer
 	};
 }
 
+/**
+ * Prepare reference images before any request-body construction or upload.
+ *
+ * Large phone photos become even larger base64 strings, and older Bun
+ * runtimes can overflow their JS stack while handling those payloads. Keep
+ * the original file on disk, but send a bounded, EXIF-upright copy to the
+ * generation provider. The cache avoids re-encoding the same attachment on a
+ * retry in the same process.
+ */
+export const REFERENCE_MAX_SIDE = 2048;
+export const REFERENCE_MAX_BYTES = 2 * 1024 * 1024;
+const REFERENCE_CACHE_MAX = 16;
+const preparedReferences = new Map<string, string>();
+
+function preparedReferenceKey(mimeType: string, base64: string): string {
+	return `${mimeType}|${createHash("sha256").update(base64).digest("hex")}`;
+}
+
+function rememberPreparedReference(key: string, value: string): void {
+	preparedReferences.delete(key);
+	preparedReferences.set(key, value);
+	while (preparedReferences.size > REFERENCE_CACHE_MAX) {
+		const oldest = preparedReferences.keys().next().value;
+		if (oldest !== undefined) preparedReferences.delete(oldest);
+	}
+}
+
+export async function prepareReferenceForUpload(dataUri: string): Promise<string> {
+	if (!dataUri.startsWith("data:")) return dataUri;
+	const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
+	if (!match) return dataUri;
+	const mimeType = match[1]!.trim().toLowerCase();
+	const base64 = match[2]!;
+	if (!(["image/jpeg", "image/png", "image/webp"].includes(mimeType))) return dataUri;
+
+	const key = preparedReferenceKey(mimeType, base64);
+	const cached = preparedReferences.get(key);
+	if (cached) return cached;
+	const input = Buffer.from(base64, "base64");
+
+	try {
+		const sharp = dependencyRequire("sharp");
+		const metadata = await sharp(input).metadata();
+		const needsRotate = (metadata.orientation ?? 1) !== 1;
+		const longSide = Math.max(metadata.width ?? 0, metadata.height ?? 0);
+		const needsScale = longSide > REFERENCE_MAX_SIDE;
+		if (!needsRotate && !needsScale && input.length <= REFERENCE_MAX_BYTES) return dataUri;
+
+		let pipeline = sharp(input);
+		if (needsRotate) pipeline = pipeline.rotate();
+		if (needsScale) {
+			const swaps = needsRotate && [5, 6, 7, 8].includes(metadata.orientation ?? 1);
+			const width = swaps ? (metadata.height ?? 0) : (metadata.width ?? 0);
+			const height = swaps ? (metadata.width ?? 0) : (metadata.height ?? 0);
+			const scale = REFERENCE_MAX_SIDE / Math.max(width, height);
+			pipeline = pipeline.resize({
+				width: Math.max(1, Math.round(width * scale)),
+				height: Math.max(1, Math.round(height * scale)),
+				fit: "inside",
+			});
+		}
+
+		const output = metadata.hasAlpha === true
+			? await pipeline.png({ compressionLevel: 9 }).toBuffer()
+			: await pipeline.jpeg({ quality: 90 }).withMetadata({ orientation: 1 }).toBuffer();
+		const prepared = `data:${metadata.hasAlpha === true ? "image/png" : "image/jpeg"};base64,${output.toString("base64")}`;
+		rememberPreparedReference(key, prepared);
+		rememberPreparedReference(preparedReferenceKey(metadata.hasAlpha === true ? "image/png" : "image/jpeg", output.toString("base64")), prepared);
+		return prepared;
+	} catch (error) {
+		// Small/unsupported fixtures may be intentionally passed through; never pass an oversized
+		// reference through when the preprocessing dependency or decoder is unavailable.
+		if (input.length > REFERENCE_MAX_BYTES) {
+			throw new Error(`Reference image preprocessing failed: ${generationErrorMessage(error)}`);
+		}
+		return dataUri;
+	}
+}
+
 export function sniffImageExt(bytes: Uint8Array, fallback = ".png"): string {
 	if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return ".png";
 	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return ".jpg";
@@ -322,6 +401,8 @@ function validateGenerationLimits(config: EffectiveGenConfig, opts: SyncGenerati
 	const count = opts.n ?? 1;
 	const max = cap?.maxImages ?? 4;
 	if (!Number.isInteger(count) || count < 1 || count > max) throw new Error(config.genModelId + " accepts n=1" + (max > 1 ? "–" + max : "") + ".");
+	if (config.genModelId === "wan2.7-image-pro" && opts.imageUrls?.length
+		&& (config.genResolution ?? opts.resolution)?.toLowerCase() === "4k") throw new Error("wan2.7-image-pro editing supports at most 2K; no paid request was sent.");
 	const maxReferences = cap?.maxReferences ?? (isGptImage25(config.genModelId!) ? 16 : 15);
 	if ((opts.imageUrls?.length ?? 0) > maxReferences) throw new Error(config.genModelId + " accepts at most " + maxReferences + " reference images.");
 }
@@ -391,9 +472,12 @@ export function generationTaskStore(config: EffectiveGenConfig): GenerationTaskS
 export function generationRequestParams(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }) {
 	const params = resolveGenParams(config.genModelId!, config.genSize, config.genResolution, config.genQuality,
 		opts.size, opts.resolution, opts.quality, config.genBackend ?? "async-task");
-	if (config.genBackend === "sync" && !params.size) params.size = isGptImage25(config.genModelId!) ? "auto" : "1024x1024";
-	return { ...params, sources: Object.fromEntries((["size", "resolution", "quality"] as const).map((field) => {
-		const configured = ({ size: config.genSize, resolution: config.genResolution, quality: config.genQuality })[field];
+	const versions = generationCapabilities(config.genBackend ?? "async-task", config.genModelId!)?.versions;
+	const version = versions ? config.genVersion ?? opts.version ?? versions[0] : undefined;
+	if ((version && !versions?.includes(version)) || (opts.version && !versions)) throw new Error("Unsupported image model version; no paid request was sent.");
+	if (config.genBackend === "sync" && !params.size) params.size = isGptImage25(config.genModelId!) || config.genModelId?.startsWith("gemini-") ? "auto" : "1024x1024";
+	return { ...params, ...(version ? { version } : {}), sources: Object.fromEntries((["size", "resolution", "quality", ...(version ? ["version" as const] : [])] as const).map((field) => {
+		const configured = ({ size: config.genSize, resolution: config.genResolution, quality: config.genQuality, version: config.genVersion })[field];
 		return [field, configured !== undefined ? config.parameterSources?.[field] ?? "config" : opts[field] !== undefined ? "tool" : "provider"];
 	})) };
 }
@@ -548,6 +632,9 @@ export async function importGenerationReceipt(config: EffectiveGenConfig, receip
 export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }, signal?: AbortSignal): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	if (opts.imageUrls?.length) {
+		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
+	}
 	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
 	opts.onParams?.(params);
@@ -562,7 +649,7 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 			const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
 			const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
 			const payload: Record<string, unknown> = { model: config.genModelId, prompt: opts.prompt, ...generationOutputOptions(config.genModelId!, opts) };
-			for (const key of ["size", "resolution", "quality"] as const) if (params[key]) payload[key] = params[key];
+			for (const key of ["size", "resolution", "quality", "version"] as const) if (params[key]) payload[key] = params[key];
 			if (opts.n && opts.n > 1) payload.n = opts.n;
 			if (opts.imageUrls?.length) {
 				const maxBytes = generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024;
@@ -618,6 +705,8 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 
 export interface SyncGenerationOptions {
 	prompt: string;
+	resolution?: string;
+	version?: "flare" | "sunburst";
 	size?: string;
 	quality?: string;
 	n?: number;
@@ -641,6 +730,9 @@ export async function generateWithSync(
 ): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	if (opts.imageUrls?.length) {
+		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
+	}
 	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
 	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
 
@@ -678,6 +770,54 @@ export async function generateWithSync(
 			 size, quality, requestedImages: opts.n ?? 1, reason: "request-id-missing" });
 		throw error;
 	};
+
+	if (config.genModelId?.startsWith("gemini-") && generationBillingProvider(prov.baseUrl) === "laozhang") {
+		const params = generationRequestParams({ ...config, genBackend: "sync" }, opts);
+		const parts: Record<string, unknown>[] = [{ text: opts.prompt }];
+		for (const ref of opts.imageUrls ?? []) {
+			let image = ref;
+			if (/^https?:\/\//i.test(ref)) {
+				const timeout = AbortSignal.timeout(20_000);
+				const response = await fetchGeneration(ref, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, "reference download", config.proxyUrl);
+				if (!response.ok || Number(response.headers.get("content-length")) > 20 * 1024 * 1024) throw new Error("Gemini reference download failed or exceeds 20MB.");
+				const reader = response.body?.getReader();
+				if (!reader) throw new Error("Gemini reference download returned no body.");
+				const chunks: Uint8Array[] = []; let length = 0;
+				try {
+					for (;;) {
+						const { done, value } = await reader.read(); if (done) break;
+						length += value.length;
+						if (length > 20 * 1024 * 1024) { await reader.cancel(); throw new Error("Gemini reference exceeds 20MB."); }
+						chunks.push(value);
+					}
+				} finally { reader.releaseLock(); }
+				if (!length) throw new Error("Gemini reference is empty.");
+				const bytes = Buffer.concat(chunks);
+				image = `data:${response.headers.get("content-type")?.split(";")[0] ?? "image/png"};base64,${Buffer.from(bytes).toString("base64")}`;
+			}
+			const { bytes, mimeType } = dataUriToBytes(image);
+			if (!bytes.length || bytes.length > 20 * 1024 * 1024 || !["image/png", "image/jpeg", "image/webp"].includes(mimeType)) throw new Error("Gemini references must be PNG, JPEG or WebP up to 20MB.");
+			parts.push({ inlineData: { mimeType, data: Buffer.from(bytes).toString("base64") } });
+		}
+		const url = new URL(`/v1beta/models/${encodeURIComponent(config.genModelId)}:generateContent`, baseUrl);
+		const res = await fetchGeneration(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, signal,
+			body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["TEXT", "IMAGE"],
+				imageConfig: { ...(params.size && params.size !== "auto" ? { aspectRatio: params.size } : {}), imageSize: params.resolution ?? "1K" } } }) }, "Gemini generation", config.proxyUrl).catch(unobservedRequest);
+		const unparsed = (error: unknown): never => { if (res.ok) notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined), readBilling(res)); throw error; };
+		const text = await res.text().catch(unparsed);
+		if (!res.ok) throw new Error(`Gemini generation failed (${res.status}): ${text.slice(0, 300)}`);
+		let json: any; try { json = JSON.parse(text); } catch (error) { return unparsed(error); }
+		const images = (Array.isArray(json?.candidates) ? json.candidates : []).flatMap((candidate: any) => Array.isArray(candidate?.content?.parts) ? candidate.content.parts : []).map((part: any) => part?.inlineData ?? part?.inline_data).filter((image: any) => typeof image?.data === "string" && image.data && typeof image.mimeType === "string" && image.mimeType.startsWith("image/"));
+		notifyUsage(opts.onUsage, normalizeImageGenerationUsage({ input_tokens: json?.usageMetadata?.promptTokenCount, output_tokens: json?.usageMetadata?.candidatesTokenCount }, config.genModelId), { ...readBilling(res), resolution: params.resolution, returnedImages: images.length });
+		if (!images.length) throw new Error("Gemini returned no image; check the billing record before retrying.");
+		const files: string[] = [];
+		for (const image of images.slice(0, opts.n ?? 1)) {
+			const bytes = new Uint8Array(Buffer.from(image.data, "base64"));
+			if (!bytes.length) throw new Error("Gemini returned an empty image.");
+			files.push(await saveImageBytes(config.outputDir, opts.filename ?? "generated-image", bytes, sniffImageExt(bytes, ".png")));
+		}
+		return files;
+	}
 
 	// Edit mode (multipart) if imageUrls present
 	if (opts.imageUrls?.length) {

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
 	extForMime,
+	GenerationPendingError,
 	generateWithAsyncTask,
 	generateWithSync,
 	generationCapabilities,
@@ -15,12 +17,16 @@ import {
 	resolveEffectiveConfig,
 	resolveGenerationReferences,
 	resolveGenParams,
+	prepareReferenceForUpload,
+	REFERENCE_MAX_BYTES,
 	saveImageBytes,
 	sniffImageExt,
 } from "../../core.ts";
 
 // Config tests never read the real agent directory or credentials.
 const agentDir = await mkdtemp(join(tmpdir(), "pi-image-gen-test-"));
+const sharedRequire = createRequire(join(homedir(), ".pi/agent/npm/package.json"));
+const sharp = sharedRequire("sharp");
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 after(async () => {
@@ -148,6 +154,71 @@ describe("APIMart GPT Image 2.5 protocol", () => {
 		await assert.rejects(generateWithAsyncTask({ ...config, genModelId: "gpt-image-2" }, { prompt: "fixture", imageUrls: Array(16).fill("https://fixture.invalid/ref.png") }), /15 reference/);
 		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: ["data:text/plain;base64,c2VjcmV0"] }), /reference.*format/i);
 		assert.equal(fetch.mock.callCount(), 0);
+	});
+});
+
+describe("reference preparation", () => {
+	it("fails closed when an oversized reference cannot be preprocessed", async (t) => {
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		const invalidOversizedJpeg = Buffer.alloc(REFERENCE_MAX_BYTES + 1).toString("base64");
+		await assert.rejects(
+			generateWithAsyncTask(config, { prompt: "fixture", imageUrls: [`data:image/jpeg;base64,${invalidOversizedJpeg}`] }),
+			/Reference image preprocessing failed/,
+		);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("scales oversized references and makes the second preparation a no-op", async () => {
+		const originalBytes = await sharp({
+			create: { width: 3456, height: 4608, channels: 3, background: { r: 24, g: 36, b: 48 } },
+		}).jpeg().toBuffer();
+		const original = `data:image/jpeg;base64,${originalBytes.toString("base64")}`;
+		const prepared = await prepareReferenceForUpload(original);
+		assert.notEqual(prepared, original);
+		const preparedBytes = Buffer.from(prepared.split(",")[1]!, "base64");
+		const metadata = await sharp(preparedBytes).metadata();
+		assert.ok(Math.max(metadata.width!, metadata.height!) <= 2048);
+		assert.ok(preparedBytes.length <= 2 * 1024 * 1024);
+		assert.ok(Math.abs(metadata.width! / metadata.height! - 3456 / 4608) < 0.01);
+		assert.equal(await prepareReferenceForUpload(prepared), prepared);
+	});
+
+	it("applies EXIF orientation while preparing a reference", async () => {
+		const rotated = await sharp({
+			create: { width: 1200, height: 1600, channels: 3, background: { r: 5, g: 5, b: 5 } },
+		}).withMetadata({ orientation: 6 }).jpeg().toBuffer();
+		const prepared = await prepareReferenceForUpload(`data:image/jpeg;base64,${rotated.toString("base64")}`);
+		const metadata = await sharp(Buffer.from(prepared.split(",")[1]!, "base64")).metadata();
+		assert.equal(metadata.orientation ?? 1, 1);
+		assert.equal(metadata.width, 1600);
+		assert.equal(metadata.height, 1200);
+	});
+
+	it("normalizes before APIMart upload instead of sending the original phone photo", async (t) => {
+		const originalBytes = await sharp({
+			create: { width: 3456, height: 4608, channels: 3, background: { r: 90, g: 70, b: 50 } },
+		}).jpeg().toBuffer();
+		const reference = `data:image/jpeg;base64,${originalBytes.toString("base64")}`;
+		let uploaded: Uint8Array | undefined;
+		t.mock.method(globalThis, "fetch", async (url, init) => {
+			if (String(url).endsWith("/uploads/images")) {
+				const file = (init!.body as FormData).get("file") as Blob;
+				uploaded = new Uint8Array(await file.arrayBuffer());
+				return Response.json({ url: "https://fixture.invalid/uploaded.jpg" });
+			}
+			if (String(url).endsWith("/images/generations")) return Response.json({ data: [{ task_id: "fixture-task" }] });
+			if (String(url).includes("/tasks/")) return Response.json({ data: { status: "processing" } });
+			throw new Error(`unexpected URL: ${String(url)}`);
+		});
+		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2",
+			outputDir: agentDir, providers: { apimart: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key" } } };
+		await assert.rejects(generateWithAsyncTask(config, { prompt: "fixture", imageUrls: [reference], waitMs: 0 }), GenerationPendingError);
+		assert.ok(uploaded);
+		assert.ok(uploaded!.length <= 2 * 1024 * 1024);
+		const metadata = await sharp(uploaded!).metadata();
+		assert.ok(Math.max(metadata.width!, metadata.height!) <= 2048);
 	});
 });
 

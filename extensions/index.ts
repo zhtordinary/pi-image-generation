@@ -241,6 +241,7 @@ export default function activate(pi: any) {
 			resolution: Type.Optional(Type.String({
 				description: "Optional output resolution tier when supported (e.g. 1k, 2k, or 4k).",
 			})),
+			version: Type.Optional(Type.Union([Type.Literal("flare"), Type.Literal("sunburst")], { description: "GPT Image 2.5 Ext version. Reader-selected version is authoritative; other models reject this parameter." })),
 			quality: Type.Optional(Type.Union([
 				Type.Literal("auto"),
 				Type.Literal("low"),
@@ -365,6 +366,7 @@ export default function activate(pi: any) {
 							prompt: params.prompt,
 							size: params.size,
 							resolution: params.resolution,
+							version: params.version,
 							quality: params.quality,
 							background: params.background,
 							output_format: params.output_format,
@@ -383,6 +385,8 @@ export default function activate(pi: any) {
 							...execution,
 							prompt: params.prompt,
 							size: params.size,
+							resolution: params.resolution,
+							version: params.version,
 							quality: params.quality,
 							background: params.background,
 							output_format: params.output_format,
