@@ -18,6 +18,7 @@ import {
 	resolveGenerationReferences,
 	resolveGenParams,
 	prepareReferenceForUpload,
+	localImageToDataUri,
 	REFERENCE_MAX_BYTES,
 	saveImageBytes,
 	sniffImageExt,
@@ -158,6 +159,19 @@ describe("APIMart GPT Image 2.5 protocol", () => {
 });
 
 describe("reference preparation", () => {
+	it("prepares a large local JPEG before converting it to base64", async () => {
+		const file = join(agentDir, "large-local-reference.jpg");
+		const source = await sharp({
+			create: { width: 3456, height: 4608, channels: 3, background: { r: 24, g: 36, b: 48 } },
+		}).jpeg().toBuffer();
+		await writeFile(file, source);
+		const uri = await localImageToDataUri(file, agentDir);
+		const bytes = Buffer.from(uri.split(",")[1]!, "base64");
+		const metadata = await sharp(bytes).metadata();
+		assert.ok(Math.max(metadata.width!, metadata.height!) <= 2048);
+		assert.ok(bytes.length <= REFERENCE_MAX_BYTES);
+	});
+
 	it("rejects an unsupported model version before preprocessing a large reference", async (t) => {
 		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
 		const config = { genEnabled: "on" as const, genProvider: "apimart", genModelId: "gpt-image-2",

@@ -6,10 +6,15 @@ export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
 
 export type GenerationBackend = "sync" | "async-task";
 
+export interface GenModelCatalogConfig extends Partial<GenerationCapabilities> {
+	id?: string;
+	name?: string;
+}
+
 export interface GenProviderConfig {
 	baseUrl: string;
 	apiKey?: string;
-	models?: (string | { id?: string; name?: string })[];
+	models?: (string | (GenModelCatalogConfig & { id: string }))[];
 }
 
 export interface GenConfigFile {
@@ -18,6 +23,7 @@ export interface GenConfigFile {
 	defaultModelId?: string;
 	defaultBackend?: GenerationBackend;
 	providers?: Record<string, GenProviderConfig>;
+	models?: Record<string, GenModelCatalogConfig> | (GenModelCatalogConfig & { id: string })[];
 }
 
 export interface GenerationOwner {
@@ -174,12 +180,82 @@ Object.assign(GEN_CAPABILITIES, {
 });
 GEN_CAPABILITIES["gemini-3.1-flash-lite-image"].backends = ["sync", "async-task"];
 
-export function generationCapabilities(backend: GenerationBackend, modelId: string): GenerationCapabilities | undefined {
-	const cap = GEN_CAPABILITIES[modelId];
+function normalizeCatalogEntry(entry: unknown): GenerationCapabilities | undefined {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+	const e = entry as Record<string, unknown>;
+	const backends = Array.isArray(e.backends) && e.backends.length
+		? (e.backends.filter((b): b is GenerationBackend => b === "sync" || b === "async-task"))
+		: ((Array.isArray(e.resolutions) && e.resolutions.length) || (Array.isArray(e.ratios) && e.ratios.length))
+			? ["async-task" as const]
+			: ["sync" as const];
+	return {
+		note: typeof e.note === "string" ? e.note : undefined,
+		backends: backends.length ? backends : ["sync"],
+		ratios: Array.isArray(e.ratios) ? e.ratios.map(String) : undefined,
+		pixelSizes: Array.isArray(e.pixelSizes) ? e.pixelSizes.map(String) : undefined,
+		resolutions: Array.isArray(e.resolutions) ? e.resolutions.map(String) : undefined,
+		qualities: Array.isArray(e.qualities) ? e.qualities.map(String) : undefined,
+		versions: Array.isArray(e.versions) ? e.versions.map(String) : undefined,
+		maxImages: typeof e.maxImages === "number" && Number.isFinite(e.maxImages) ? e.maxImages : undefined,
+		maxReferences: typeof e.maxReferences === "number" && Number.isFinite(e.maxReferences) ? e.maxReferences : undefined,
+		maxReferenceBytes: typeof e.maxReferenceBytes === "number" && Number.isFinite(e.maxReferenceBytes) ? e.maxReferenceBytes : undefined,
+	};
+}
+
+function mergeCatalogSource(target: Record<string, GenerationCapabilities>, source: unknown): void {
+	if (!source) return;
+	if (Array.isArray(source)) {
+		for (const item of source) {
+			if (item && typeof item === "object" && typeof (item as { id?: string }).id === "string" && (item as { id: string }).id.trim()) {
+				const cap = normalizeCatalogEntry(item);
+				if (cap) {
+					target[(item as { id: string }).id.trim()] = { ...(target[(item as { id: string }).id.trim()] ?? {}), ...cap };
+				}
+			}
+		}
+	} else if (typeof source === "object") {
+		for (const [key, val] of Object.entries(source as Record<string, unknown>)) {
+			if (!key.trim()) continue;
+			const cap = normalizeCatalogEntry(val);
+			if (cap) {
+				target[key.trim()] = { ...(target[key.trim()] ?? {}), ...cap };
+			}
+		}
+	}
+}
+
+export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: string): Record<string, GenerationCapabilities> {
+	const catalog: Record<string, GenerationCapabilities> = { ...GEN_CAPABILITIES };
+	const globalModelsFile = readJsonSafe<unknown>(join(agentDir, "image-models.json"));
+	mergeCatalogSource(catalog, globalModelsFile);
+	const globalGenFile = readJsonSafe<GenConfigFile>(join(agentDir, "image-generation.json"));
+	if (globalGenFile.models) mergeCatalogSource(catalog, globalGenFile.models);
+	if (globalGenFile.providers) {
+		for (const prov of Object.values(globalGenFile.providers)) {
+			if (Array.isArray(prov.models)) mergeCatalogSource(catalog, prov.models);
+		}
+	}
+	if (projectCwd) {
+		const projectModelsFile = readJsonSafe<unknown>(join(projectCwd, ".pi", "image-models.json"));
+		mergeCatalogSource(catalog, projectModelsFile);
+		const projectGenFile = readJsonSafe<GenConfigFile>(join(projectCwd, ".pi", "image-generation.json"));
+		if (projectGenFile.models) mergeCatalogSource(catalog, projectGenFile.models);
+		if (projectGenFile.providers) {
+			for (const prov of Object.values(projectGenFile.providers)) {
+				if (Array.isArray(prov.models)) mergeCatalogSource(catalog, prov.models);
+			}
+		}
+	}
+	return catalog;
+}
+
+export function generationCapabilities(backend: GenerationBackend, modelId: string, agentDir?: string): GenerationCapabilities | undefined {
+	const dynamicCatalog = loadDynamicModelCatalog(agentDir);
+	const cap = dynamicCatalog[modelId];
 	if (!cap || !cap.backends.includes(backend)) return undefined;
 	if (backend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
 	return isGptImage25(modelId) && backend === "async-task"
-		? { ...cap, pixelSizes: undefined, ratios: GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
+		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
 }
 
@@ -451,10 +527,11 @@ export function genProviderModels(provider: GenProviderConfig): string[] {
 	} catch { /* Custom endpoints retain their configured model list. */ }
 	return models;
 }
-export function generationPanelCapabilities(provider?: string): Record<string, GenerationCapabilities> {
+export function generationPanelCapabilities(provider?: string, agentDir?: string, cwd?: string): Record<string, GenerationCapabilities> {
 	const backend: GenerationBackend = provider?.toLowerCase() === "apimart" ? "async-task" : "sync";
-	return Object.fromEntries(Object.keys(GEN_CAPABILITIES).map((model) => {
-		const cap = generationCapabilities(backend, model) ?? GEN_CAPABILITIES[model];
+	const catalog = loadDynamicModelCatalog(agentDir, cwd);
+	return Object.fromEntries(Object.keys(catalog).map((model) => {
+		const cap = generationCapabilities(backend, model, agentDir) ?? catalog[model];
 		return [model, { ...cap, resolutions: cap.resolutions ?? [] }];
 	}));
 }

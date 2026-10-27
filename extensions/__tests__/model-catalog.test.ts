@@ -3,7 +3,8 @@ import { after, test } from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { generationCapabilities, resolveGenParams } from "../../config.ts";
+import { writeFile } from "node:fs/promises";
+import { generationCapabilities, generationPanelCapabilities, loadDynamicModelCatalog, resolveGenParams } from "../../config.ts";
 import { generateWithAsyncTask, generateWithSync, generationRequestParams } from "../../core.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pi-image-model-catalog-"));
@@ -92,4 +93,69 @@ test("HTTP 200 without an image preserves billing evidence and is never retried"
   assert.equal(observed.length, 1);
   assert.equal(observed[0].requestId, "catalog-no-image");
   assert.equal(observed[0].returnedImages, 0);
+});
+
+test("dynamic config-driven catalog decouples models from plugin code", async () => {
+  const customAgentDir = join(root, "agent-dynamic");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(customAgentDir, { recursive: true });
+
+  // 1. Write an image-models.json with a brand new model
+  await writeFile(join(customAgentDir, "image-models.json"), JSON.stringify([
+    {
+      id: "brand-new-custom-model",
+      note: "配置驱动声明的新模型",
+      backends: ["async-task"],
+      resolutions: ["1K", "2K"],
+      ratios: ["1:1", "16:9"],
+      maxImages: 2,
+      maxReferences: 8,
+    }
+  ]));
+
+  // 2. Write image-generation.json with models map and provider-level models
+  await writeFile(join(customAgentDir, "image-generation.json"), JSON.stringify({
+    models: {
+      "gpt-image-2": {
+        note: "配置自定义覆盖说明",
+        maxImages: 3,
+      }
+    },
+    providers: {
+      laozhang: {
+        baseUrl: "https://api.laozhang.ai/v1",
+        models: [
+          {
+            id: "laozhang-special-model",
+            note: "老张新模型",
+            backends: ["sync"],
+            pixelSizes: ["1024x1024", "2048x2048"],
+            qualities: ["standard", "hd"],
+            maxImages: 1,
+            maxReferences: 0,
+          }
+        ]
+      }
+    }
+  }));
+
+  const catalog = loadDynamicModelCatalog(customAgentDir);
+  assert.ok(catalog["brand-new-custom-model"], "new model must be present");
+  assert.equal(catalog["brand-new-custom-model"].maxImages, 2);
+  assert.equal(catalog["brand-new-custom-model"].note, "配置驱动声明的新模型");
+
+  assert.equal(catalog["gpt-image-2"].maxImages, 3, "existing model field should be overridden");
+  assert.equal(catalog["gpt-image-2"].note, "配置自定义覆盖说明");
+
+  assert.ok(catalog["laozhang-special-model"], "provider-level model must be present");
+  assert.equal(catalog["laozhang-special-model"].maxReferences, 0);
+
+  const panel = generationPanelCapabilities("apimart", customAgentDir);
+  assert.ok(panel["brand-new-custom-model"]);
+  assert.deepEqual(panel["brand-new-custom-model"].resolutions, ["1K", "2K"]);
+
+  // Parameters resolve according to the dynamic model's config
+  const resolved = resolveGenParams("brand-new-custom-model", "16:9", "2K", "any");
+  assert.equal(resolved.size, "16:9");
+  assert.equal(resolved.resolution, "2K");
 });

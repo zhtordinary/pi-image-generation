@@ -117,18 +117,13 @@ function rememberPreparedReference(key: string, value: string): void {
 	}
 }
 
-export async function prepareReferenceForUpload(dataUri: string): Promise<string> {
-	if (!dataUri.startsWith("data:")) return dataUri;
-	const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
-	if (!match) return dataUri;
-	const mimeType = match[1]!.trim().toLowerCase();
-	const base64 = match[2]!;
-	if (!(["image/jpeg", "image/png", "image/webp"].includes(mimeType))) return dataUri;
-
-	const key = preparedReferenceKey(mimeType, base64);
+async function prepareReferenceBytes(input: Buffer, mimeType: string, original?: string): Promise<string> {
+	if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+		return original ?? `data:${mimeType};base64,${input.toString("base64")}`;
+	}
+	const key = preparedReferenceBytesKey(mimeType, input);
 	const cached = preparedReferences.get(key);
 	if (cached) return cached;
-	const input = Buffer.from(base64, "base64");
 
 	try {
 		const sharp = dependencyRequire("sharp");
@@ -136,7 +131,11 @@ export async function prepareReferenceForUpload(dataUri: string): Promise<string
 		const needsRotate = (metadata.orientation ?? 1) !== 1;
 		const longSide = Math.max(metadata.width ?? 0, metadata.height ?? 0);
 		const needsScale = longSide > REFERENCE_MAX_SIDE;
-		if (!needsRotate && !needsScale && input.length <= REFERENCE_MAX_BYTES) return dataUri;
+		if (!needsRotate && !needsScale && input.length <= REFERENCE_MAX_BYTES) {
+			const value = original ?? `data:${mimeType};base64,${input.toString("base64")}`;
+			rememberPreparedReference(key, value);
+			return value;
+		}
 
 		let pipeline = sharp(input);
 		if (needsRotate) pipeline = pipeline.rotate();
@@ -145,28 +144,34 @@ export async function prepareReferenceForUpload(dataUri: string): Promise<string
 			const width = swaps ? (metadata.height ?? 0) : (metadata.width ?? 0);
 			const height = swaps ? (metadata.width ?? 0) : (metadata.height ?? 0);
 			const scale = REFERENCE_MAX_SIDE / Math.max(width, height);
-			pipeline = pipeline.resize({
-				width: Math.max(1, Math.round(width * scale)),
-				height: Math.max(1, Math.round(height * scale)),
-				fit: "inside",
-			});
+			pipeline = pipeline.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), fit: "inside" });
 		}
 
 		const output = metadata.hasAlpha === true
 			? await pipeline.png({ compressionLevel: 9 }).toBuffer()
 			: await pipeline.jpeg({ quality: 90 }).withMetadata({ orientation: 1 }).toBuffer();
-		const prepared = `data:${metadata.hasAlpha === true ? "image/png" : "image/jpeg"};base64,${output.toString("base64")}`;
+		const outputMime = metadata.hasAlpha === true ? "image/png" : "image/jpeg";
+		const outputBase64 = output.toString("base64");
+		const prepared = `data:${outputMime};base64,${outputBase64}`;
 		rememberPreparedReference(key, prepared);
-		rememberPreparedReference(preparedReferenceKey(metadata.hasAlpha === true ? "image/png" : "image/jpeg", output.toString("base64")), prepared);
+		rememberPreparedReference(preparedReferenceKey(outputMime, outputBase64), prepared);
 		return prepared;
 	} catch (error) {
-		// Small/unsupported fixtures may be intentionally passed through; never pass an oversized
-		// reference through when the preprocessing dependency or decoder is unavailable.
-		if (input.length > REFERENCE_MAX_BYTES) {
-			throw new Error(`Reference image preprocessing failed: ${generationErrorMessage(error)}`);
-		}
-		return dataUri;
+		if (input.length > REFERENCE_MAX_BYTES) throw new Error(`Reference image preprocessing failed: ${generationErrorMessage(error)}`);
+		return original ?? `data:${mimeType};base64,${input.toString("base64")}`;
 	}
+}
+
+export async function prepareReferenceForUpload(dataUri: string): Promise<string> {
+	if (!dataUri.startsWith("data:")) return dataUri;
+	const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
+	if (!match) return dataUri;
+	const mimeType = match[1]!.trim().toLowerCase();
+	const base64 = match[2]!;
+	const key = preparedReferenceKey(mimeType, base64);
+	const cached = preparedReferences.get(key);
+	if (cached) return cached;
+	return prepareReferenceBytes(Buffer.from(base64, "base64"), mimeType, dataUri);
 }
 
 export function sniffImageExt(bytes: Uint8Array, fallback = ".png"): string {
@@ -206,7 +211,7 @@ export async function localImageToDataUri(filePath: string, cwd: string): Promis
 	const ext = sniffImageExt(bytes, "");
 	if (!ext) throw new Error("Unsupported reference image format: expected PNG, JPEG, WebP, GIF, or BMP.");
 	const mime = mimeForExt(ext);
-	return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+	return prepareReferenceBytes(Buffer.from(bytes), mime);
 }
 
 function readableFilenameLabel(prefix: string): string {
