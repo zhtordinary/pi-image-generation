@@ -195,6 +195,7 @@ export default function activate(pi: any) {
 	});
 
 	// ── Tool: generate_image ──────────────────────────────────────────────────
+	let generationParameters: { properties: Record<string, unknown> };
 	pi.registerTool({
 		name: "generate_image",
 		label: "generate_image",
@@ -214,12 +215,12 @@ export default function activate(pi: any) {
 			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
-			"Model and variant selection belong to Reader/session configuration, not this per-call tool. Set genModelId (and genVersion only for gpt-image-2.5-ext) in Reader settings; do not pass a version field to generate_image.",
+			"Use only the declared generate_image fields; undeclared fields are rejected. Model and variant selection belong to Reader/session configuration, not this per-call tool. Set genModelId (and genVersion only for gpt-image-2.5-ext) in Reader settings; do not pass a version field to generate_image.",
 			"A pending response means only that foreground waiting ended. Use generation_task to inspect or recover the original task; do not submit another paid image. A successful recovery returns saved images without regenerating them.",
 			"When providing filename, use a short human-readable label in the user's language; Chinese and other Unicode labels are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp and a numeric collision suffix only when needed.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
-		parameters: Type.Object({
+		parameters: generationParameters = Type.Object({
 			prompt: Type.String({ description: "What to draw or how to edit" }),
 			action: Type.Optional(Type.Union([
 				Type.Literal("generate"),
@@ -307,6 +308,16 @@ export default function activate(pi: any) {
 						type: "text" as const,
 						text: `Error: generate_image call limit reached (${MAX_GEN_CALLS_PER_TURN} per turn). Stop retrying this turn.`,
 					}],
+				};
+			}
+
+			const unknownField = Object.keys(params).find((field) => !Object.hasOwn(generationParameters.properties, field));
+			if (unknownField) {
+				return {
+					isError: true,
+					content: [{ type: "text" as const, text: unknownField === "version"
+						? "Error: generate_image does not accept version. Select the model and variant in Reader/session settings; no image request was sent."
+						: "Error: generate_image received an undeclared parameter. Use only the documented tool fields; no image request was sent." }],
 				};
 			}
 

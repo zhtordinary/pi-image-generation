@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { localImageToDataUri, resolveGenerationReferences, generateWithAsyncTask, GenerationPendingError, resolveEffectiveConfig } from "../../core.ts";
 
 // Resolve Pi's existing peer dependency; Node loads TypeScript without a test loader.
@@ -25,6 +25,7 @@ const sdkPath = [join(homedir(), ".local/share/pi-web-reader/current"), join(hom
 	.map((root) => join(root, "node_modules/@earendil-works/pi-coding-agent/dist/index.js")).find(existsSync);
 assert.ok(sdkPath, "Pi SDK is required for native lifecycle regression tests");
 const { ExtensionRunner, createExtensionRuntime } = await import(pathToFileURL(sdkPath).href);
+const { validateToolArguments } = await import(pathToFileURL(join(dirname(sdkPath), "../../pi-ai/dist/utils/validation.js")).href);
 const root = await mkdtemp(join(tmpdir(), "pi-generation-routing-"));
 const agentDir = join(root, "agent");
 await mkdir(agentDir);
@@ -90,6 +91,28 @@ describe("generation-only tool routing", () => {
 		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image", "generation_task"]);
 		assert.equal(h.tool.parameters.properties.version, undefined);
 		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
+	});
+
+	it("rejects undeclared tool fields after SDK validation and preserves the per-run attempt limit", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("before_agent_start")({ prompt: "fixture", images: [] }, h.ctx);
+		const args = validateToolArguments(h.tool, { name: "generate_image", arguments: {
+			prompt: "fixture", action: "generate", reference_mode: "none", version: "sunburst",
+		} });
+		assert.equal(args.version, "sunburst", "SDK must pass the undeclared field to the tool in this configuration");
+		const first = await h.tool.execute("unknown-version", args, undefined, undefined, h.ctx);
+		assert.equal(first.isError, true);
+		assert.match(first.content[0].text, /does not accept version.*Reader\/session.*no image request/i);
+		for (let i = 0; i < 4; i++) {
+			const extra = await h.tool.execute(`unknown-${i}`, { prompt: "fixture", seed: 1 }, undefined, undefined, h.ctx);
+			assert.equal(extra.isError, true); assert.match(extra.content[0].text, /undeclared parameter/i);
+		}
+		const limited = await generate(h, { reference_mode: "none" });
+		assert.match(limited.content[0].text, /call limit reached/i);
+		assert.equal(fetch.mock.callCount(), 0);
+		await h.hooks.get("before_agent_start")({ prompt: "next run", images: [] }, h.ctx);
+		assertSuccess(await generate(h, { reference_mode: "none" }));
+		assert.equal(fetch.mock.callCount(), 1);
 	});
 
 	it("records loaded runtime capabilities outside model context before any image request", async () => {
