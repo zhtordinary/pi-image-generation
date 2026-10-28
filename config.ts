@@ -256,7 +256,12 @@ export function generationCapabilities(backend: GenerationBackend, modelId: stri
 	const cap = dynamicCatalog[modelId];
 	const capabilityBackend = backend === "chat-completions" ? "sync" : backend;
 	if (!cap || !cap.backends.includes(capabilityBackend)) return undefined;
-	if (backend === "chat-completions" && !CHAT_COMPLETIONS_IMAGE_MODELS.has(modelId)) return undefined;
+	if (backend === "chat-completions") {
+		if (!CHAT_COMPLETIONS_IMAGE_MODELS.has(modelId)) return undefined;
+		// CPA's chat endpoint accepts only prompt/reference content. Keep model
+		// limits for validation, but never expose or resolve image controls.
+		return { ...cap, ratios: undefined, pixelSizes: undefined, resolutions: undefined, qualities: undefined };
+	}
 	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
 	return isGptImage25(modelId) && capabilityBackend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
@@ -535,8 +540,8 @@ export function genProviderModels(provider: GenProviderConfig): string[] {
 	} catch { /* Custom endpoints retain their configured model list. */ }
 	return models;
 }
-export function generationPanelCapabilities(provider?: string, agentDir?: string, cwd?: string): Record<string, GenerationCapabilities> {
-	const backend: GenerationBackend = provider?.toLowerCase() === "apimart" ? "async-task" : "sync";
+export function generationPanelCapabilities(provider?: string, agentDir?: string, cwd?: string, backendOverride?: GenerationBackend): Record<string, GenerationCapabilities> {
+	const backend: GenerationBackend = backendOverride ?? (provider?.toLowerCase() === "apimart" ? "async-task" : "sync");
 	const catalog = loadDynamicModelCatalog(agentDir, cwd);
 	return Object.fromEntries(Object.keys(catalog).map((model) => {
 		const cap = generationCapabilities(backend, model, agentDir) ?? catalog[model];

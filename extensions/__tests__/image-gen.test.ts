@@ -541,6 +541,32 @@ describe("CPA chat-completions image requests", () => {
 			assert.deepEqual(await readFile(files[0]), png);
 		});
 	}
+
+	it("ignores stale size, resolution, and quality settings for chat-completions", async (t) => {
+		const outputDir = await mkdtemp(join(tmpdir(), "pi-cpa-chat-options-"));
+		t.after(() => rm(outputDir, { recursive: true, force: true }));
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const params: any[] = [];
+		t.mock.method(globalThis, "fetch", async (_url, init) => {
+			const body = JSON.parse(init?.body as string);
+			assert.equal(body.model, "gemini-3.1-flash-image");
+			assert.equal(body.messages[0].content, "make an image");
+			assert.equal(Object.hasOwn(body, "size"), false);
+			assert.equal(Object.hasOwn(body, "resolution"), false);
+			assert.equal(Object.hasOwn(body, "quality"), false);
+			return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] } }] });
+		});
+		const files = await generateWithChatCompletions({
+			genEnabled: "on", genProvider: "cpa", genModelId: "gemini-3.1-flash-image",
+			genSize: "16:9", genResolution: "4K", genQuality: "max", outputDir,
+			providers: { cpa: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key", backend: "chat-completions" } },
+		}, { prompt: "make an image", size: "1:1", resolution: "2K", quality: "high", onParams: (value) => params.push(value) });
+		assert.equal(files.length, 1);
+		assert.equal(params.length, 1);
+		assert.equal(params[0].size, undefined);
+		assert.equal(params[0].resolution, undefined);
+		assert.equal(params[0].quality, undefined);
+	});
 });
 
 describe("image usage persistence", () => {

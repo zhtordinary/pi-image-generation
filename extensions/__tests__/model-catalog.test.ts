@@ -30,6 +30,11 @@ test("latest and low-cost APIMart models have explicit parameter contracts", () 
   assert.equal(resolveGenParams("gpt-image-2.5-ext", "5:4", "2K", "high").quality, undefined);
   assert.equal(resolveGenParams("z-image-turbo", "auto", "2K", "high").size, "1:1");
   assert.equal(generationCapabilities("sync", "gemini-nano-banana-2.1")?.maxImages, 1);
+  const chat = generationCapabilities("chat-completions", "gemini-3.1-flash-image");
+  assert.ok(chat);
+  assert.equal(chat.ratios, undefined);
+  assert.equal(chat.resolutions, undefined);
+  assert.equal(chat.qualities, undefined);
 });
 
 test("Ext version is explicit, respects Reader configuration and enters task identity", () => {
@@ -179,6 +184,10 @@ test("dynamic config-driven catalog decouples models from plugin code", async ()
   const panel = generationPanelCapabilities("apimart", customAgentDir);
   assert.ok(panel["brand-new-custom-model"]);
   assert.deepEqual(panel["brand-new-custom-model"].resolutions, ["1K", "2K"]);
+  const chatPanel = generationPanelCapabilities("cpa", customAgentDir, undefined, "chat-completions");
+  assert.deepEqual(chatPanel["gemini-3.1-flash-image"].resolutions, []);
+  assert.equal(chatPanel["gemini-3.1-flash-image"].ratios, undefined);
+  assert.equal(chatPanel["gemini-3.1-flash-image"].qualities, undefined);
 
   // Parameters resolve according to the dynamic model's config
   const resolved = resolveGenParams("brand-new-custom-model", "16:9", "2K", "any");
