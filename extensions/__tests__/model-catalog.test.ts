@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeFile } from "node:fs/promises";
-import { generationCapabilities, generationPanelCapabilities, loadDynamicModelCatalog, resolveGenParams } from "../../config.ts";
+import { GEN_CAPABILITIES, generationCapabilities, generationPanelCapabilities, loadDynamicModelCatalog, resolveGenParams } from "../../config.ts";
 import { generateWithAsyncTask, generateWithSync, generationRequestParams } from "../../core.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pi-image-model-catalog-"));
@@ -95,6 +95,29 @@ test("HTTP 200 without an image preserves billing evidence and is never retried"
   assert.equal(observed[0].returnedImages, 0);
 });
 
+test("partial catalogs preserve unspecified capabilities and explicit empty arrays across sources", async () => {
+  const agent = join(root, "partial-agent"), project = join(root, "partial-project");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(agent, { recursive: true }); await mkdir(join(project, ".pi"), { recursive: true });
+  await writeFile(join(agent, "image-models.json"), JSON.stringify([
+    { id: "gpt-image-2", ratios: [], maxImages: 2 },
+    { id: "new-async-model", ratios: ["3:4"] },
+    { id: "new-invalid-backend-model", backends: ["invalid"], ratios: ["3:4"] },
+  ]));
+  await writeFile(join(agent, "image-generation.json"), JSON.stringify({ models: { "gpt-image-2": { maxReferences: 7 } },
+    providers: { fixture: { baseUrl: "https://fixture.invalid/v1", models: [{ id: "gpt-image-2", versions: [] }] } } }));
+  await writeFile(join(project, ".pi/image-models.json"), JSON.stringify({ "gpt-image-2": { maxImages: 3 } }));
+  await writeFile(join(project, ".pi/image-generation.json"), JSON.stringify({ models: [{ id: "gpt-image-2", resolutions: [] }],
+    providers: { fixture: { baseUrl: "https://fixture.invalid/v1", models: [{ id: "gpt-image-2", maxReferences: 9 }] } } }));
+  const catalog = loadDynamicModelCatalog(agent, project);
+  const model = catalog["gpt-image-2"];
+  assert.deepEqual(model.backends, ["async-task"]); assert.deepEqual(model.ratios, []);
+  assert.deepEqual(model.resolutions, []); assert.deepEqual(model.versions, []);
+  assert.equal(model.maxImages, 3); assert.equal(model.maxReferences, 9);
+  assert.deepEqual(catalog["new-async-model"].backends, ["async-task"]);
+  assert.deepEqual(catalog["new-invalid-backend-model"].backends, ["sync"]);
+});
+
 test("dynamic config-driven catalog decouples models from plugin code", async () => {
   const customAgentDir = join(root, "agent-dynamic");
   const { mkdir } = await import("node:fs/promises");
@@ -146,6 +169,9 @@ test("dynamic config-driven catalog decouples models from plugin code", async ()
 
   assert.equal(catalog["gpt-image-2"].maxImages, 3, "existing model field should be overridden");
   assert.equal(catalog["gpt-image-2"].note, "配置自定义覆盖说明");
+  assert.deepEqual(catalog["gpt-image-2"].backends, GEN_CAPABILITIES["gpt-image-2"].backends);
+  assert.deepEqual(catalog["gpt-image-2"].ratios, GEN_CAPABILITIES["gpt-image-2"].ratios);
+  assert.equal(catalog["gpt-image-2"].maxReferences, GEN_CAPABILITIES["gpt-image-2"].maxReferences);
 
   assert.ok(catalog["laozhang-special-model"], "provider-level model must be present");
   assert.equal(catalog["laozhang-special-model"].maxReferences, 0);

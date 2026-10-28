@@ -180,26 +180,22 @@ Object.assign(GEN_CAPABILITIES, {
 });
 GEN_CAPABILITIES["gemini-3.1-flash-lite-image"].backends = ["sync", "async-task"];
 
-function normalizeCatalogEntry(entry: unknown): GenerationCapabilities | undefined {
+function normalizeCatalogEntry(entry: unknown, existing?: GenerationCapabilities): GenerationCapabilities | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
 	const e = entry as Record<string, unknown>;
-	const backends = Array.isArray(e.backends) && e.backends.length
-		? (e.backends.filter((b): b is GenerationBackend => b === "sync" || b === "async-task"))
-		: ((Array.isArray(e.resolutions) && e.resolutions.length) || (Array.isArray(e.ratios) && e.ratios.length))
-			? ["async-task" as const]
-			: ["sync" as const];
-	return {
-		note: typeof e.note === "string" ? e.note : undefined,
-		backends: backends.length ? backends : ["sync"],
-		ratios: Array.isArray(e.ratios) ? e.ratios.map(String) : undefined,
-		pixelSizes: Array.isArray(e.pixelSizes) ? e.pixelSizes.map(String) : undefined,
-		resolutions: Array.isArray(e.resolutions) ? e.resolutions.map(String) : undefined,
-		qualities: Array.isArray(e.qualities) ? e.qualities.map(String) : undefined,
-		versions: Array.isArray(e.versions) ? e.versions.map(String) : undefined,
-		maxImages: typeof e.maxImages === "number" && Number.isFinite(e.maxImages) ? e.maxImages : undefined,
-		maxReferences: typeof e.maxReferences === "number" && Number.isFinite(e.maxReferences) ? e.maxReferences : undefined,
-		maxReferenceBytes: typeof e.maxReferenceBytes === "number" && Number.isFinite(e.maxReferenceBytes) ? e.maxReferenceBytes : undefined,
-	};
+	const declaredBackends = Array.isArray(e.backends) ? e.backends.filter((b): b is GenerationBackend => b === "sync" || b === "async-task") : [];
+	const inferredBackends: GenerationBackend[] = Array.isArray(e.backends) && e.backends.length
+		? ["sync"]
+		: ((Array.isArray(e.resolutions) && e.resolutions.length) || (Array.isArray(e.ratios) && e.ratios.length)) ? ["async-task"] : ["sync"];
+	const result: GenerationCapabilities = { ...existing, backends: declaredBackends.length ? declaredBackends : existing?.backends ?? inferredBackends };
+	if (typeof e.note === "string") result.note = e.note;
+	for (const key of ["ratios", "pixelSizes", "resolutions", "qualities", "versions"] as const) {
+		if (Array.isArray(e[key])) result[key] = e[key].map(String);
+	}
+	for (const key of ["maxImages", "maxReferences", "maxReferenceBytes"] as const) {
+		if (typeof e[key] === "number" && Number.isFinite(e[key])) result[key] = e[key];
+	}
+	return result;
 }
 
 function mergeCatalogSource(target: Record<string, GenerationCapabilities>, source: unknown): void {
@@ -207,19 +203,17 @@ function mergeCatalogSource(target: Record<string, GenerationCapabilities>, sour
 	if (Array.isArray(source)) {
 		for (const item of source) {
 			if (item && typeof item === "object" && typeof (item as { id?: string }).id === "string" && (item as { id: string }).id.trim()) {
-				const cap = normalizeCatalogEntry(item);
-				if (cap) {
-					target[(item as { id: string }).id.trim()] = { ...(target[(item as { id: string }).id.trim()] ?? {}), ...cap };
-				}
+				const id = (item as { id: string }).id.trim();
+				const cap = normalizeCatalogEntry(item, target[id]);
+				if (cap) target[id] = cap;
 			}
 		}
 	} else if (typeof source === "object") {
 		for (const [key, val] of Object.entries(source as Record<string, unknown>)) {
 			if (!key.trim()) continue;
-			const cap = normalizeCatalogEntry(val);
-			if (cap) {
-				target[key.trim()] = { ...(target[key.trim()] ?? {}), ...cap };
-			}
+			const id = key.trim();
+			const cap = normalizeCatalogEntry(val, target[id]);
+			if (cap) target[id] = cap;
 		}
 	}
 }
