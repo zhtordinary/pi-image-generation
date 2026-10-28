@@ -20,6 +20,8 @@ export interface GenerationTask {
 	count: number;
 	owner?: GenerationOwner;
 	fingerprint?: string;
+	fingerprintVersion?: 2;
+	referenceDecision?: "none" | "shrink" | "keep";
 	params: ResolvedGenerationParams & { sources?: Record<string, string> };
 	tasks: Array<{ id: string; receiptId: string; billing: ImageGenerationBilling; usage: GenerationUsage; terminal?: boolean }>;
 	images: Array<{ url: string; file?: string; sha256?: string }>;
@@ -45,6 +47,8 @@ function validateTask(value: unknown, id: string): GenerationTask {
 		|| !Number.isInteger(task.count) || task.count < 1 || task.count > 4
 		|| typeof task.outputDir !== "string" || !isAbsolute(task.outputDir) || !task.params
 		|| !Array.isArray(task.tasks) || !Array.isArray(task.images)) throw new Error("Invalid persisted image task.");
+	if (task.fingerprintVersion !== undefined && (task.fingerprintVersion !== 2 || !/^[a-f0-9]{64}$/.test(task.fingerprint ?? "")
+		|| !["none", "shrink", "keep"].includes(task.referenceDecision ?? ""))) throw new Error("Invalid image task fingerprint.");
 	const endpoint = new URL(task.baseUrl);
 	if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
 		throw new Error("Invalid image task endpoint.");

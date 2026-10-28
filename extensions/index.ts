@@ -3,11 +3,8 @@ import { Type } from "typebox";
 import { basename } from "node:path";
 import {
 	collectGenerationReferences,
-	dataUriToBytes,
-	downloadToFile,
 	generateWithAsyncTask,
 	generateWithSync,
-	localImageToDataUri,
 	MAX_GEN_CALLS_PER_TURN,
 	readGeneratedImageContent,
 	recordGenerationUsage,
@@ -20,8 +17,8 @@ import {
 	type GenerationAction,
 	type GenerationReferenceMode,
 	type GenerationReference,
-	GenerationPendingError, generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationRequestParams, generationSessionConfig,
-	type GenerationTask, type GenerationOwner,
+	GenerationPendingError, ReferenceDecisionRequired, referenceWarningText, generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationRequestParams, generationSessionConfig,
+	type GenerationTask, type GenerationOwner, type GenerationReferenceInput, type ReferenceWarning, type ReferenceDecisionRequest, type ReferenceDecision,
 } from "../core.ts";
 
 import { latestGenerationReceipts } from "../billing.ts";
@@ -36,6 +33,8 @@ interface SessionImageState {
 	recentTurnReferences: GenerationReference[];
 	genCallCount: number;
 	pendingGeneratedFiles?: string[];
+	pendingReferenceWarnings?: string[];
+	decisionControllers?: Set<AbortController>;
 	billingTimer?: ReturnType<typeof setTimeout>;
 	billingAbort?: AbortController;
 	billingPasses?: number;
@@ -73,7 +72,7 @@ export default function activate(pi: any) {
 	}
 	function taskSummary(task: GenerationTask) {
 		return { id: task.id, state: task.state, provider: task.provider, model: task.model, owner: task.owner,
-			params: task.params, upstreamTaskIds: task.tasks.map((item) => item.id),
+			params: task.params, referenceDecision: task.referenceDecision, upstreamTaskIds: task.tasks.map((item) => item.id),
 			files: task.images.filter((image) => image.sha256).map((image) => image.file),
 			billing: task.tasks.map((item) => ({ id: item.receiptId, ...item.billing })) };
 	}
@@ -140,14 +139,19 @@ export default function activate(pi: any) {
 			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
 		});
 	});
-	pi.on("session_before_switch", stopBilling);
-	pi.on("session_shutdown", stopBilling);
+	function stopSession(_event: unknown, ctx: ExtensionContext) {
+		stopBilling();
+		if (ctx?.sessionManager) for (const controller of getSessionState(ctx).decisionControllers ?? []) controller.abort();
+	}
+	pi.on("session_before_switch", stopSession);
+	pi.on("session_shutdown", stopSession);
 
 	// Keep generation references local; files are loaded only by generate_image.
 	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
 		const state = getSessionState(ctx);
 		state.genCallCount = 0;
 		state.pendingGeneratedFiles = undefined;
+		state.pendingReferenceWarnings = undefined;
 
 		state.currentTurnReferences = collectGenerationReferences(event.prompt ?? "", event.images ?? []);
 		if (state.currentTurnReferences.length > 0) {
@@ -170,26 +174,29 @@ export default function activate(pi: any) {
 		};
 	});
 
-	// Keep saved images visible even when the model replies with a plain file link.
+	// Keep saved images and reference warnings visible in the final reply.
 	pi.on("message_end", async (event: any, ctx: ExtensionContext) => {
 		if (event.message?.role !== "assistant" || event.message.stopReason === "toolUse") return;
 		const state = getSessionState(ctx);
-		const files = state.pendingGeneratedFiles;
-		if (!files?.length) return;
+		const files = state.pendingGeneratedFiles ?? [];
+		const warnings = [...new Set(state.pendingReferenceWarnings ?? [])];
+		if (!files.length && !warnings.length) return;
 
 		state.pendingGeneratedFiles = undefined;
+		state.pendingReferenceWarnings = undefined;
 		const currentContent = Array.isArray(event.message.content)
 			? event.message.content
 			: [{ type: "text", text: String(event.message.content ?? "") }];
 		const text = currentContent.filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n");
 		const shownPaths = new Set([...text.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)]
 			.map((match) => match[1].trim().replace(/^<|>$/g, "")));
-		const missing = files.filter((file) => !shownPaths.has(file));
-		if (missing.length === 0) return;
+		const additions = [...warnings.filter((warning) => !text.includes(warning)),
+			...files.filter((file) => !shownPaths.has(file)).map((file) => `![${basename(file)}](${file})`)];
+		if (additions.length === 0) return;
 		return {
 			message: {
 				...event.message,
-				content: [...currentContent, { type: "text", text: `\n\n${missing.map((file) => `![${basename(file)}](${file})`).join("\n")}` }],
+				content: [...currentContent, { type: "text", text: `\n\n${additions.join("\n")}` }],
 			},
 		};
 	});
@@ -217,6 +224,7 @@ export default function activate(pi: any) {
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
 			"Use only the declared generate_image fields; undeclared fields are rejected. Model and variant selection belong to Reader/session configuration, not this per-call tool. Set genModelId (and genVersion only for gpt-image-2.5-ext) in Reader settings; do not pass a version field to generate_image.",
 			"A pending response means only that foreground waiting ended. Use generation_task to inspect or recover the original task; do not submit another paid image. A successful recovery returns saved images without regenerating them.",
+			"An oversized reference requires an interactive host decision. If decisionRequired is returned because the host has no UI, report the limitation instead of retrying or choosing on the user's behalf.",
 			"When providing filename, use a short human-readable label in the user's language; Chinese and other Unicode labels are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp and a numeric collision suffix only when needed.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
 		],
@@ -326,8 +334,32 @@ export default function activate(pi: any) {
 			const owner = await sessionOwner(extCtx);
 			let currentTask: GenerationTask | undefined;
 			let effectiveParams: ReturnType<typeof generationRequestParams> | undefined;
+			const warnings: string[] = [];
+			const withWarnings = (text: string) => [text, ...warnings].join("\n");
+			const executionAbort = new AbortController();
+			(state.decisionControllers ??= new Set()).add(executionAbort);
+			const signals = [_signal, extCtx.signal, executionAbort.signal].filter((value): value is AbortSignal => Boolean(value));
+			const executionSignal = AbortSignal.any(signals);
 			const execution = {
 				owner, requestKey: `${owner.sessionId}:${_toolCallId}`,
+				onReferenceWarning: (warning: ReferenceWarning) => {
+					const text = `Warning: ${referenceWarningText(warning)}`;
+					warnings.push(text);
+					(state.pendingReferenceWarnings ??= []).push(text);
+					try { void Promise.resolve(_onUpdate?.({ content: [{ type: "text", text }], details: { referenceWarnings: [...warnings] } })).catch(() => undefined); }
+					catch { /* Final results retain the warning. */ }
+				},
+				onReferenceDecision: async (request: ReferenceDecisionRequest): Promise<ReferenceDecision> => {
+					if (!extCtx.hasUI) throw new ReferenceDecisionRequired(request);
+					const shrink = "缩小至 2 MiB（可能损失细节）", keep = "保持当前大小上传（可能失败）", cancel = "取消";
+					const choices = [...(request.canShrink ? [shrink] : []), ...(request.canKeep ? [keep] : []), cancel];
+					const images = request.images.map((image) => `#${image.index + 1} ${(image.bytes / 1024 / 1024).toFixed(2)} MiB ${image.mimeType}`).join(", ");
+					try {
+						const selected = await extCtx.ui.select(`参考图超过 2 MiB：${images}`, choices, { signal: executionSignal });
+						if (executionSignal.aborted) return "cancel";
+						return selected === shrink ? "shrink" : selected === keep ? "keep" : "cancel";
+					} catch { return "cancel"; }
+				},
 				onTask: (task: GenerationTask) => { currentTask = task; },
 				onParams: (value: ReturnType<typeof generationRequestParams>) => {
 					effectiveParams = value;
@@ -338,20 +370,15 @@ export default function activate(pi: any) {
 				const explicitRefs = Array.isArray(params.image_urls) ? params.image_urls : [];
 				const action = params.action as GenerationAction | undefined;
 				const referenceMode = params.reference_mode as GenerationReferenceMode | undefined;
-				let imageUrls: string[] = [];
+				let referenceInputs: GenerationReferenceInput[] = [];
 
 				try {
 					if (explicitRefs.length > 0) {
 						if ((referenceMode && referenceMode !== "none") || params.reference_indices?.length) {
 							throw new Error("image_urls cannot be combined with automatic reference selection.");
 						}
-						for (const ref of explicitRefs) {
-							if (/^https?:\/\//i.test(ref)) {
-								imageUrls.push(ref);
-							} else {
-								imageUrls.push(await localImageToDataUri(ref, extCtx.cwd));
-							}
-						}
+						referenceInputs = explicitRefs.map((ref: string, index: number) =>
+							/^https?:\/\//i.test(ref) ? { index, url: ref } : { index, path: ref, cwd: extCtx.cwd });
 					} else {
 						const resolution = resolveGenerationReferences(
 							action,
@@ -360,8 +387,10 @@ export default function activate(pi: any) {
 							state.currentTurnReferences,
 							state.recentTurnReferences,
 						);
-						imageUrls = await Promise.all(resolution.images.map(({ image }) =>
-							"path" in image ? localImageToDataUri(image.path, extCtx.cwd) : `data:${image.mimeType};base64,${image.data}`));
+						const available = resolution.source === "recent_turn" ? state.recentTurnReferences : state.currentTurnReferences;
+						referenceInputs = resolution.images.map(({ image }) => "path" in image
+							? { index: available.indexOf(image), path: image.path, cwd: extCtx.cwd }
+							: { index: available.indexOf(image), data: image.data, mimeType: image.mimeType });
 					}
 				} catch (error) {
 					throw new GenerationStageError("reference preparation", "local reference", error);
@@ -383,10 +412,10 @@ export default function activate(pi: any) {
 							output_compression: params.output_compression,
 							onUsage,
 							n: params.n,
-							imageUrls,
+							referenceInputs,
 							filename: params.filename,
 						},
-						extCtx.signal,
+						executionSignal,
 					);
 				} else {
 					files = await generateWithSync(
@@ -402,10 +431,10 @@ export default function activate(pi: any) {
 							output_compression: params.output_compression,
 							onUsage,
 							n: params.n,
-							imageUrls,
+							referenceInputs,
 							filename: params.filename,
 						},
-						extCtx.signal,
+						executionSignal,
 					);
 				}
 
@@ -417,24 +446,29 @@ export default function activate(pi: any) {
 				return {
 					content: [{
 						type: "text" as const,
-						text: `Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`,
+						text: withWarnings(`Successfully generated ${files.length} image(s):\n${lines.join("\n")}\nThe saved images are attached inline. In the final reply, keep the exact Markdown image links above unchanged; do not replace them with plain download links or bare paths.`),
 					}, ...inlineImages],
-					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, effectiveParams, task: currentTask ? taskSummary(currentTask) : undefined, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
+					details: { files, model: config.genModelId, inlineImageCount: inlineImages.length, effectiveParams, referenceWarnings: warnings, task: currentTask ? taskSummary(currentTask) : undefined, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 				};
 			} catch (err) {
 				if (err instanceof GenerationPendingError) return {
-					content: [{ type: "text" as const, text: err.message }],
-					details: { task: taskSummary(err.task), effectiveParams, imageGeneration: [...recorder.receipts.values()] },
+					content: [{ type: "text" as const, text: withWarnings(err.message) }],
+					details: { task: taskSummary(err.task), effectiveParams, referenceWarnings: warnings, imageGeneration: [...recorder.receipts.values()] },
+				};
+				if (err instanceof ReferenceDecisionRequired) return {
+					isError: true,
+					content: [{ type: "text" as const, text: withWarnings(`${err.message} No reference upload or image submission was made. Use a UI-enabled host or a programmatic decision callback; do not retry automatically.`) }],
+					details: { decisionRequired: err.request, referenceWarnings: warnings },
 				};
 				return {
 					isError: true,
-					details: { task: currentTask ? taskSummary(currentTask) : undefined, effectiveParams, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
+					details: { task: currentTask ? taskSummary(currentTask) : undefined, effectiveParams, referenceWarnings: warnings, imageGeneration: [...recorder.receipts.values()], usagePersistenceErrors: recorder.usagePersistenceErrors },
 					content: [{
 						type: "text" as const,
-						text: `Error during image generation: ${generationErrorMessage(err)}`,
+						text: withWarnings(`Error during image generation: ${generationErrorMessage(err)}`),
 					}],
 				};
-			} finally { await scheduleBilling(extCtx).catch(() => undefined); }
+			} finally { state.decisionControllers?.delete(executionAbort); await scheduleBilling(extCtx).catch(() => undefined); }
 		},
 	});
 

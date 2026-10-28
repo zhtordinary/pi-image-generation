@@ -98,17 +98,36 @@ export function dataUriToBytes(dataUri: string): { bytes: Uint8Array<ArrayBuffer
 export const REFERENCE_MAX_SIDE = 2048;
 export const REFERENCE_MAX_BYTES = 2 * 1024 * 1024;
 const REFERENCE_CACHE_MAX = 16;
-const preparedReferences = new Map<string, string>();
 
-function preparedReferenceKey(mimeType: string, base64: string): string {
-	return `${mimeType}|${createHash("sha256").update(base64).digest("hex")}`;
+export type GenerationReferenceInput =
+	| { index: number; path: string; cwd: string }
+	| { index: number; data: string; mimeType: string }
+	| { index: number; url: string }
+	| { index: number; dataUri: string };
+export type ReferenceDecision = "shrink" | "keep" | "cancel";
+export interface ReferenceWarning { index: number; bytes: number; code: "unverified" }
+export interface ReferenceDecisionRequest {
+	images: Array<{ index: number; bytes: number; mimeType: string }>;
+	canShrink: boolean;
+	canKeep: boolean;
 }
+export class ReferenceDecisionRequired extends Error {
+	readonly request: ReferenceDecisionRequest;
+	constructor(request: ReferenceDecisionRequest) {
+		super("Reference images exceed 2 MiB; a user decision is required before upload or generation.");
+		this.name = "ReferenceDecisionRequired";
+		this.request = request;
+	}
+}
+
+type PreparedReferenceBytes = { bytes: Buffer; mimeType: string; changed: boolean; verified: boolean };
+const preparedReferences = new Map<string, PreparedReferenceBytes>();
 
 function preparedReferenceBytesKey(mimeType: string, bytes: Uint8Array): string {
 	return `${mimeType}|${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
-function rememberPreparedReference(key: string, value: string): void {
+function rememberPreparedReference(key: string, value: PreparedReferenceBytes): void {
 	preparedReferences.delete(key);
 	preparedReferences.set(key, value);
 	while (preparedReferences.size > REFERENCE_CACHE_MAX) {
@@ -117,9 +136,9 @@ function rememberPreparedReference(key: string, value: string): void {
 	}
 }
 
-async function prepareReferenceBytes(input: Buffer, mimeType: string, original?: string): Promise<string> {
+async function prepareReferenceBytes(input: Buffer, mimeType: string): Promise<PreparedReferenceBytes> {
 	if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
-		return original ?? `data:${mimeType};base64,${input.toString("base64")}`;
+		return { bytes: input, mimeType, changed: false, verified: true };
 	}
 	const key = preparedReferenceBytesKey(mimeType, input);
 	const cached = preparedReferences.get(key);
@@ -128,11 +147,12 @@ async function prepareReferenceBytes(input: Buffer, mimeType: string, original?:
 	try {
 		const sharp = dependencyRequire("sharp");
 		const metadata = await sharp(input).metadata();
+		if (!metadata.width || !metadata.height) throw new Error("Reference image dimensions are unavailable.");
 		const needsRotate = (metadata.orientation ?? 1) !== 1;
 		const longSide = Math.max(metadata.width ?? 0, metadata.height ?? 0);
 		const needsScale = longSide > REFERENCE_MAX_SIDE;
 		if (!needsRotate && !needsScale && input.length <= REFERENCE_MAX_BYTES) {
-			const value = original ?? `data:${mimeType};base64,${input.toString("base64")}`;
+			const value = { bytes: input, mimeType, changed: false, verified: true };
 			rememberPreparedReference(key, value);
 			return value;
 		}
@@ -151,15 +171,25 @@ async function prepareReferenceBytes(input: Buffer, mimeType: string, original?:
 			? await pipeline.png({ compressionLevel: 9 }).toBuffer()
 			: await pipeline.jpeg({ quality: 90 }).withMetadata({ orientation: 1 }).toBuffer();
 		const outputMime = metadata.hasAlpha === true ? "image/png" : "image/jpeg";
-		const outputBase64 = output.toString("base64");
-		const prepared = `data:${outputMime};base64,${outputBase64}`;
+		const prepared = { bytes: output, mimeType: outputMime, changed: true, verified: true };
 		rememberPreparedReference(key, prepared);
-		rememberPreparedReference(preparedReferenceKey(outputMime, outputBase64), prepared);
+		rememberPreparedReference(preparedReferenceBytesKey(outputMime, output), { ...prepared, changed: false });
 		return prepared;
 	} catch (error) {
 		if (input.length > REFERENCE_MAX_BYTES) throw new Error(`Reference image preprocessing failed: ${generationErrorMessage(error)}`);
-		return original ?? `data:${mimeType};base64,${input.toString("base64")}`;
+		return { bytes: input, mimeType, changed: false, verified: false };
 	}
+}
+
+export function referenceWarningText(warning: ReferenceWarning): string {
+	return `Reference ${warning.index + 1} (${warning.bytes} bytes) could not be verified for dimensions or orientation; its original bytes were retained.`;
+}
+
+function emitReferenceWarning(warning: ReferenceWarning, onWarning?: (warning: ReferenceWarning) => void): void {
+	try {
+		if (onWarning) { onWarning(warning); return; }
+	} catch { /* Fall back to the host warning channel. */ }
+	process.emitWarning(referenceWarningText(warning), { code: "IMAGE_REFERENCE_UNVERIFIED" });
 }
 
 export async function prepareReferenceForUpload(dataUri: string): Promise<string> {
@@ -167,11 +197,9 @@ export async function prepareReferenceForUpload(dataUri: string): Promise<string
 	const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUri);
 	if (!match) return dataUri;
 	const mimeType = match[1]!.trim().toLowerCase();
-	const base64 = match[2]!;
-	const key = preparedReferenceKey(mimeType, base64);
-	const cached = preparedReferences.get(key);
-	if (cached) return cached;
-	return prepareReferenceBytes(Buffer.from(base64, "base64"), mimeType, dataUri);
+	const prepared = await prepareReferenceBytes(Buffer.from(match[2]!, "base64"), mimeType);
+	if (!prepared.verified) emitReferenceWarning({ index: 0, bytes: prepared.bytes.length, code: "unverified" });
+	return prepared.changed ? `data:${prepared.mimeType};base64,${prepared.bytes.toString("base64")}` : dataUri;
 }
 
 export function sniffImageExt(bytes: Uint8Array, fallback = ".png"): string {
@@ -202,16 +230,139 @@ export function mimeForExt(ext: string): string {
 	return "image/png";
 }
 
-export async function localImageToDataUri(filePath: string, cwd: string): Promise<string> {
+async function readLocalReference(filePath: string, cwd: string): Promise<{ bytes: Buffer; mimeType: string }> {
 	const fullPath = resolve(cwd, expandLeadingTilde(filePath));
 	const info = await stat(fullPath);
 	if (!info.isFile()) throw new Error("Reference image must be a regular file.");
 	if (info.size > 50 * 1024 * 1024) throw new Error("Reference image exceeds the 50 MB limit.");
 	const bytes = await readFile(fullPath);
+	if (bytes.length > 50 * 1024 * 1024) throw new Error("Reference image exceeds the 50 MB limit.");
 	const ext = sniffImageExt(bytes, "");
 	if (!ext) throw new Error("Unsupported reference image format: expected PNG, JPEG, WebP, GIF, or BMP.");
-	const mime = mimeForExt(ext);
-	return prepareReferenceBytes(Buffer.from(bytes), mime);
+	return { bytes, mimeType: mimeForExt(ext) };
+}
+
+export async function localImageToDataUri(filePath: string, cwd: string): Promise<string> {
+	const { bytes, mimeType } = await readLocalReference(filePath, cwd);
+	const prepared = await prepareReferenceBytes(bytes, mimeType);
+	if (!prepared.verified) emitReferenceWarning({ index: 0, bytes: prepared.bytes.length, code: "unverified" });
+	return `data:${prepared.mimeType};base64,${prepared.bytes.toString("base64")}`;
+}
+
+type PreparedGenerationReference =
+	| { index: number; url: string }
+	| { index: number; image: PreparedReferenceBytes; originalDataUri?: string; originalBase64?: string; wireMimeType: string };
+
+function assertReferenceActive(signal?: AbortSignal): void {
+	if (signal?.aborted) throw signal.reason ?? new Error("Image request was cancelled before submission.");
+}
+
+async function awaitReferenceDecision(
+	decide: NonNullable<SyncGenerationOptions["onReferenceDecision"]>, request: ReferenceDecisionRequest, signal?: AbortSignal,
+): Promise<ReferenceDecision> {
+	assertReferenceActive(signal);
+	const pending = Promise.resolve().then(() => decide(request, signal));
+	if (!signal) return pending;
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const finish = (value?: ReferenceDecision, error?: unknown) => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", abort);
+			if (error !== undefined) reject(error); else resolve(value!);
+		};
+		const abort = () => finish(undefined, signal.reason ?? new Error("Image request was cancelled before submission."));
+		signal.addEventListener("abort", abort, { once: true });
+		if (signal.aborted) abort();
+		pending.then((value) => finish(value), (error) => finish(undefined, error));
+	});
+}
+
+async function shrinkReference(image: PreparedReferenceBytes, signal?: AbortSignal): Promise<PreparedReferenceBytes> {
+	const sharp = dependencyRequire("sharp");
+	const metadata = await sharp(image.bytes).metadata();
+	const width = metadata.width ?? 0, height = metadata.height ?? 0;
+	if (!width || !height) throw new Error("Reference image dimensions are unavailable.");
+	for (let attempt = 1; attempt <= 8; attempt++) {
+		assertReferenceActive(signal);
+		const scale = Math.pow(0.75, attempt);
+		const pipeline = sharp(image.bytes).resize({ width: Math.max(1, Math.floor(width * scale)),
+			height: Math.max(1, Math.floor(height * scale)), fit: "inside", withoutEnlargement: true });
+		const bytes = metadata.hasAlpha === true ? await pipeline.png({ compressionLevel: 9 }).toBuffer()
+			: await pipeline.jpeg({ quality: 90 }).withMetadata({ orientation: 1 }).toBuffer();
+		if (bytes.length <= REFERENCE_MAX_BYTES) return { bytes, mimeType: metadata.hasAlpha === true ? "image/png" : "image/jpeg", changed: true, verified: true };
+	}
+	throw new Error("Reference image could not be reduced to 2 MiB; no image request was sent.");
+}
+
+async function prepareGenerationReferences(
+	config: EffectiveGenConfig, opts: SyncGenerationOptions, signal?: AbortSignal, replayDecision?: "none" | "shrink" | "keep",
+): Promise<{ imageUrls: string[]; decision: "none" | "shrink" | "keep" }> {
+	if (opts.referenceInputs !== undefined && opts.imageUrls?.length) throw new Error("referenceInputs and imageUrls cannot be combined.");
+	const inputs: GenerationReferenceInput[] = opts.referenceInputs ?? (opts.imageUrls ?? []).map((value, index) =>
+		/^https?:\/\//i.test(value) ? { index, url: value } : { index, dataUri: value });
+	const prepared: PreparedGenerationReference[] = [];
+	for (const input of inputs) {
+		assertReferenceActive(signal);
+		if (!Number.isSafeInteger(input.index) || input.index < 0) throw new Error("Reference source index must be a non-negative integer.");
+		if ("url" in input) { prepared.push({ index: input.index, url: input.url }); continue; }
+		try {
+			let bytes: Buffer, mimeType: string, originalDataUri: string | undefined, originalBase64: string | undefined;
+			if ("path" in input) ({ bytes, mimeType } = await readLocalReference(input.path, input.cwd));
+			else if ("data" in input) { bytes = Buffer.from(input.data, "base64"); mimeType = input.mimeType; originalBase64 = input.data; }
+			else { const decoded = dataUriToBytes(input.dataUri); bytes = Buffer.from(decoded.bytes); mimeType = decoded.mimeType; originalDataUri = input.dataUri; }
+			const image = await prepareReferenceBytes(bytes, mimeType.toLowerCase());
+			if (!image.verified) emitReferenceWarning({ index: input.index, bytes: image.bytes.length, code: "unverified" }, opts.onReferenceWarning);
+			prepared.push({ index: input.index, image, originalDataUri, originalBase64, wireMimeType: (originalDataUri || originalBase64) && !image.changed ? mimeType.trim() : image.mimeType });
+		} catch (error) { throw new GenerationStageError("reference preparation", "local reference", error); }
+	}
+	assertReferenceActive(signal);
+	const asyncBackend = config.genBackend === "async-task";
+	const geminiSync = !asyncBackend && config.genModelId?.startsWith("gemini-") && generationBillingProvider(config.providers[config.genProvider!]?.baseUrl ?? "") === "laozhang";
+	const maxBytes = asyncBackend ? generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024
+		: geminiSync ? 20 * 1024 * 1024 : undefined;
+	const allowed = asyncBackend ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : geminiSync ? ["image/png", "image/jpeg", "image/webp"] : undefined;
+	for (const item of prepared) if ("image" in item) {
+		if (!item.image.bytes.length) throw new Error("Reference image is empty.");
+		if (allowed && !allowed.includes(item.wireMimeType)) throw new Error(asyncBackend
+			? "APIMart reference upload format must be PNG, JPEG, WebP, or GIF." : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
+	}
+	const oversized = prepared.filter((item): item is Extract<PreparedGenerationReference, { image: PreparedReferenceBytes }> =>
+		"image" in item && item.image.bytes.length > REFERENCE_MAX_BYTES);
+	const canShrink = oversized.every((item) => item.image.verified && ["image/png", "image/jpeg", "image/webp"].includes(item.image.mimeType));
+	const canKeep = prepared.every((item) => !("image" in item) || (item.image.bytes.length > 0 && (maxBytes === undefined || item.image.bytes.length <= maxBytes)));
+	let decision: "none" | "shrink" | "keep" = replayDecision ?? "none";
+	if (oversized.length > 0) {
+		if (replayDecision === "none") throw new Error("Existing image task inputs cannot be verified; use generation_task to recover the original task.");
+		if (!replayDecision) {
+			const request = { images: oversized.map((item) => ({ index: item.index, bytes: item.image.bytes.length, mimeType: item.image.mimeType })), canShrink, canKeep };
+			if (!canShrink && !canKeep) throw new Error("Reference images cannot be uploaded within the backend limits.");
+			if (!opts.onReferenceDecision) throw new ReferenceDecisionRequired(request);
+			let selected: ReferenceDecision;
+			try { selected = await awaitReferenceDecision(opts.onReferenceDecision, request, signal); }
+			catch (error) {
+				if (error instanceof ReferenceDecisionRequired) throw error;
+				throw new Error("Reference image decision was cancelled or unavailable; no image request was sent.");
+			}
+			assertReferenceActive(signal);
+			if (selected !== "shrink" && selected !== "keep") throw new Error("Reference image decision was cancelled; no image request was sent.");
+			decision = selected;
+		}
+		if (decision === "shrink") {
+			if (!canShrink) throw new Error("These reference images cannot be reduced without changing their format or animation.");
+			for (const item of oversized) { assertReferenceActive(signal); item.image = await shrinkReference(item.image, signal); item.originalDataUri = undefined; item.originalBase64 = undefined; item.wireMimeType = item.image.mimeType; }
+		} else if (!canKeep) throw new Error("Reference image exceeds the backend upload limit.");
+	}
+	assertReferenceActive(signal);
+	for (const item of prepared) if ("image" in item && (!item.image.bytes.length || (maxBytes !== undefined && item.image.bytes.length > maxBytes))) {
+		throw new Error(asyncBackend ? `APIMart reference upload must be non-empty and at most ${maxBytes! / 1024 / 1024} MB.` : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
+	}
+	return { imageUrls: prepared.map((item) => {
+		if ("url" in item) return item.url;
+		if (!item.image.changed && item.originalDataUri) return item.originalDataUri;
+		if (!item.image.changed && item.originalBase64) return `data:${item.wireMimeType};base64,${item.originalBase64}`;
+		return `data:${item.image.mimeType};base64,${item.image.bytes.toString("base64")}`;
+	}), decision };
 }
 
 function readableFilenameLabel(prefix: string): string {
@@ -410,10 +561,10 @@ function validateGenerationLimits(config: EffectiveGenConfig, opts: SyncGenerati
 	const count = opts.n ?? 1;
 	const max = cap?.maxImages ?? 4;
 	if (!Number.isInteger(count) || count < 1 || count > max) throw new Error(config.genModelId + " accepts n=1" + (max > 1 ? "–" + max : "") + ".");
-	if (config.genModelId === "wan2.7-image-pro" && opts.imageUrls?.length
+	if (config.genModelId === "wan2.7-image-pro" && (opts.referenceInputs?.length || opts.imageUrls?.length)
 		&& (config.genResolution ?? opts.resolution)?.toLowerCase() === "4k") throw new Error("wan2.7-image-pro editing supports at most 2K; no paid request was sent.");
 	const maxReferences = cap?.maxReferences ?? (isGptImage25(config.genModelId!) ? 16 : 15);
-	if ((opts.imageUrls?.length ?? 0) > maxReferences) throw new Error(config.genModelId + " accepts at most " + maxReferences + " reference images.");
+	if ((opts.referenceInputs?.length ?? opts.imageUrls?.length ?? 0) > maxReferences) throw new Error(config.genModelId + " accepts at most " + maxReferences + " reference images.");
 }
 
 export async function reconcileGenerationReceipt(receipt: GenerationReceipt, config: EffectiveGenConfig, signal?: AbortSignal): Promise<GenerationReceipt> {
@@ -638,37 +789,59 @@ export async function importGenerationReceipt(config: EffectiveGenConfig, receip
 		await store.write(task); return task;
 	});
 }
+const activeGenerationRequests = new Set<string>();
+
 export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }, signal?: AbortSignal): Promise<string[]> {
 	const prov = config.providers[config.genProvider!];
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
 	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
 	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
-	if (opts.imageUrls?.length) {
-		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
-	}
-	opts.onParams?.(params);
+	const outputOptions = generationOutputOptions(config.genModelId!, opts);
 	const store = generationTaskStore(config);
 	const id = generationTaskId(opts.requestKey);
-	const fingerprint = createHash("sha256").update(JSON.stringify([config.genProvider, config.genModelId, prov.baseUrl, opts.prompt, opts.imageUrls, params, opts.n ?? 1])).digest("hex");
-	return store.withLock(id, async () => {
+	const activeKey = `${store.directory}:${id}`;
+	if (opts.requestKey && activeGenerationRequests.has(activeKey)) throw new Error("Image task is busy in another operation; use generation_task to query it.");
+	if (opts.requestKey) activeGenerationRequests.add(activeKey);
+	try {
+		const previous = await store.withLock(id, () => store.read(id));
+		if (previous) {
+			checkTaskOwner(previous, opts.owner);
+			if (previous.state === "submitting" || previous.state === "submission_unknown") throw new Error(`Image task ${id} has an unconfirmed submission; never resubmit automatically. Provider reconciliation is required.`);
+			if (previous.fingerprintVersion !== 2) throw new Error(`Image task ${id} cannot verify the original output options; use generation_task to recover it.`);
+			if (previous.state === "failed") throw new Error(`APIMart task ${id} failed; check the billing record before retrying.`);
+		}
+		let prepared: Awaited<ReturnType<typeof prepareGenerationReferences>>;
+		try { prepared = await prepareGenerationReferences({ ...config, genBackend: "async-task" }, opts, signal, previous?.referenceDecision); }
+		catch (error) {
+			if (previous && !signal?.aborted) throw new Error(`Image task ${id} exists but its inputs cannot be verified; use generation_task to recover it.`);
+			throw error;
+		}
+		opts = { ...opts, imageUrls: prepared.imageUrls, referenceInputs: undefined };
+		opts.onParams?.(params);
+		const fingerprint = createHash("sha256").update(JSON.stringify([2, config.genProvider, config.genModelId, prov.baseUrl, opts.prompt,
+			opts.imageUrls, params, opts.n ?? 1, outputOptions, resolve(config.outputDir), opts.filename ?? "generated-image", prepared.decision])).digest("hex");
+		return await store.withLock(id, async () => {
 		let task = await store.read(id);
-		if (task && task.fingerprint !== fingerprint) throw new Error("Image submission identity was reused with different inputs; no request was sent.");
+		if (task) {
+			checkTaskOwner(task, opts.owner);
+			if (task.state === "submitting" || task.state === "submission_unknown") throw new Error(`Image task ${id} has an unconfirmed submission; never resubmit automatically. Provider reconciliation is required.`);
+			if (task.fingerprintVersion !== 2 || task.fingerprint !== fingerprint) throw new Error("Image submission identity was reused with different inputs or cannot be verified; use generation_task to recover the original task.");
+		}
+		assertReferenceActive(signal);
 		if (!task) {
 			const startedAt = Date.now();
 			const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
 			const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
-			const payload: Record<string, unknown> = { model: config.genModelId, prompt: opts.prompt, ...generationOutputOptions(config.genModelId!, opts) };
+			const payload: Record<string, unknown> = { model: config.genModelId, prompt: opts.prompt, ...outputOptions };
 			for (const key of ["size", "resolution", "quality", "version"] as const) if (params[key]) payload[key] = params[key];
 			if (opts.n && opts.n > 1) payload.n = opts.n;
 			if (opts.imageUrls?.length) {
-				const maxBytes = generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024;
 				const references: string[] = [];
 				for (const [index, ref] of opts.imageUrls.entries()) {
+					assertReferenceActive(signal);
 					if (/^https?:\/\//i.test(ref)) { references.push(ref); continue; }
 					const { bytes, mimeType } = dataUriToBytes(ref);
-					if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) throw new Error("APIMart reference upload format must be PNG, JPEG, WebP, or GIF.");
-					if (bytes.length === 0 || bytes.length > maxBytes) throw new Error(`APIMart reference upload must be non-empty and at most ${maxBytes / 1024 / 1024} MB.`);
 					const url = new URL("uploads/images", baseUrl);
 					try {
 						const form = new FormData(); form.append("file", new Blob([bytes], { type: mimeType }), `reference${index}${extForMime(mimeType)}`);
@@ -682,9 +855,10 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 				}
 				payload.image_urls = references;
 			}
+			assertReferenceActive(signal);
 			task = { version: 1, id, state: "submitting", createdAt: startedAt, updatedAt: startedAt, provider: config.genProvider!, model: config.genModelId!,
 				baseUrl: prov.baseUrl, outputDir: resolve(config.outputDir), filename: opts.filename ?? "generated-image", count: opts.n ?? 1,
-				owner: opts.owner, fingerprint, params, tasks: [], images: [] };
+				owner: opts.owner, fingerprint, fingerprintVersion: 2, referenceDecision: prepared.decision, params, tasks: [], images: [] };
 			await store.write(task); opts.onTask?.(task);
 			const submitUrl = new URL("images/generations", baseUrl);
 			try {
@@ -710,7 +884,8 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 		if (recovered.state === "failed") throw new Error(`APIMart task ${id} failed; check the billing record before retrying.`);
 		if (recovered.state !== "saved") throw new GenerationPendingError(recovered);
 		return recovered.images.slice(0, recovered.count).map((image) => image.file!);
-	});
+		});
+	} finally { if (opts.requestKey) activeGenerationRequests.delete(activeKey); }
 }
 
 export interface SyncGenerationOptions {
@@ -721,6 +896,9 @@ export interface SyncGenerationOptions {
 	quality?: string;
 	n?: number;
 	imageUrls?: string[];
+	referenceInputs?: GenerationReferenceInput[];
+	onReferenceDecision?: (request: ReferenceDecisionRequest, signal?: AbortSignal) => Promise<ReferenceDecision>;
+	onReferenceWarning?: (warning: ReferenceWarning) => void;
 	filename?: string;
 	background?: "auto" | "opaque" | "transparent";
 	output_format?: "png" | "jpeg" | "webp";
@@ -743,9 +921,9 @@ export async function generateWithSync(
 	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
 	validateGenerationLimits({ ...config, genBackend: "sync" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "sync" }, opts);
-	if (opts.imageUrls?.length) {
-		opts = { ...opts, imageUrls: await Promise.all(opts.imageUrls.map(prepareReferenceForUpload)) };
-	}
+	const outputOptions = generationOutputOptions(config.genModelId!, opts);
+	const prepared = await prepareGenerationReferences({ ...config, genBackend: "sync" }, opts, signal);
+	opts = { ...opts, imageUrls: prepared.imageUrls, referenceInputs: undefined };
 	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
 	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
 
@@ -761,8 +939,6 @@ export async function generateWithSync(
 		opts.quality,
 		"sync",
 	);
-
-	const outputOptions = generationOutputOptions(config.genModelId!, opts);
 
 	const headers: Record<string, string> = {};
 	if (apiKey) headers.authorization = `Bearer ${apiKey}`;

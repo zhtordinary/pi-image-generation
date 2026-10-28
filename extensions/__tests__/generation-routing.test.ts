@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
-import { mkdir, mkdtemp, rm, truncate, writeFile, realpath } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile, realpath } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
+import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -41,13 +42,23 @@ after(async () => {
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 	await rm(root, { recursive: true, force: true });
 });
-const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const sharp = createRequire(join(homedir(), ".pi/agent/npm/package.json"))("sharp");
+const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "#476280" } }).png().toBuffer();
 const photo = join(root, "圣家堂.png");
 const spacedPhoto = join(root, "旅行 图.png");
 await writeFile(photo, png);
 const spacedPng = Buffer.concat([png, Buffer.from([1])]);
 const attachmentPng = Buffer.concat([png, Buffer.from([2])]);
 await writeFile(spacedPhoto, spacedPng);
+let largePhoto: string | undefined;
+async function largeReference(): Promise<string> {
+	if (!largePhoto) {
+		largePhoto = join(root, "large-reference.png");
+		const bytes = await sharp(randomBytes(1024 * 1024 * 4), { raw: { width: 1024, height: 1024, channels: 4 } }).png().toBuffer();
+		await writeFile(largePhoto, bytes);
+	}
+	return largePhoto;
+}
 
 function harness() {
 	const hooks = new Map<string, any>();
@@ -364,6 +375,93 @@ describe("generation-only tool routing", () => {
 		const result = await generate(h, {}, other);
 		assert.match(result.content[0].text, /No image/i);
 		assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("shows a small-reference warning in both the tool result and final reply", async (t) => {
+		const h = harness(); const fetch = mockProvider(t); const updates: any[] = [];
+		const invalid = join(root, "small-invalid-reference.jpg"); await writeFile(invalid, Buffer.from([0xff, 0xd8, 0xff, 0]));
+		await h.hooks.get("before_agent_start")({ prompt: `@${invalid}`, images: [] }, h.ctx);
+		const result = await h.tool.execute("warn-reference", { prompt: "fixture", action: "edit", reference_mode: "auto_current" },
+			undefined, (update: any) => updates.push(update), h.ctx);
+		assertSuccess(result); assert.equal(fetch.mock.callCount(), 1);
+		assert.match(result.content[0].text, /Warning: Reference 1.*without verifying|Warning: Reference 1.*could not be verified/i);
+		assert.equal(result.details.referenceWarnings.length, 1); assert.ok(updates.some((item) => item.details?.referenceWarnings));
+		assert.doesNotMatch(result.content[0].text, /small-invalid-reference/);
+		const final = await h.hooks.get("message_end")({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } }, h.ctx);
+		assert.match(final.message.content[1].text, /Warning: Reference 1/);
+	});
+
+	it("retains a small-reference warning when the provider fails", async (t) => {
+		const h = harness(); const invalid = join(root, "small-invalid-failed.jpg"); await writeFile(invalid, Buffer.from([0xff, 0xd8, 0xff, 0]));
+		t.mock.method(globalThis, "fetch", async () => new Response("fixture error", { status: 503 }));
+		await h.hooks.get("before_agent_start")({ prompt: `@${invalid}`, images: [] }, h.ctx);
+		const result = await generate(h, { action: "edit" });
+		assert.equal(result.isError, true); assert.match(result.content[0].text, /Warning: Reference 1/);
+		assert.equal(result.details.referenceWarnings.length, 1);
+		const final = await h.hooks.get("message_end")({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Failed" }] } }, h.ctx);
+		assert.match(final.message.content[1].text, /Warning: Reference 1/);
+	});
+
+	it("retains a small-reference warning when an asynchronous task remains pending", async (t) => {
+		const h = harness(); const invalid = join(root, "small-invalid-pending.jpg"); await writeFile(invalid, Buffer.from([0xff, 0xd8, 0xff, 0]));
+		const projectDir = join(root, ".pi"); await mkdir(projectDir, { recursive: true });
+		const projectConfig = join(projectDir, "image-generation.json");
+		await writeFile(projectConfig, JSON.stringify({ providers: { apimart: { baseUrl: "https://fixture.invalid/v1" } } }));
+		t.after(() => rm(projectConfig, { force: true }));
+		let now = 1_800_000; t.mock.method(Date, "now", () => { now += 310_000; return now; });
+		t.mock.method(globalThis, "fetch", async (url: any) => {
+			if (String(url).endsWith("/uploads/images")) return Response.json({ url: "https://fixture.invalid/reference.jpg" });
+			if (String(url).endsWith("/images/generations")) return Response.json({ task_id: "warning-pending" });
+			return Response.json({ data: { id: "warning-pending", status: "processing" } });
+		});
+		const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getEntries: () => [
+			{ type: "custom", customType: "image-generation-config", data: { genProvider: "apimart", genModelId: "gpt-image-2" } },
+		] } };
+		await h.hooks.get("before_agent_start")({ prompt: `@${invalid}`, images: [] }, ctx);
+		const result = await generate(h, { action: "edit" }, ctx);
+		assert.match(result.content[0].text, /still pending/i); assert.match(result.content[0].text, /Warning: Reference 1/);
+		assert.equal(result.details.referenceWarnings.length, 1);
+		await h.hooks.get("session_shutdown")({}, ctx);
+	});
+
+	it("cancels an oversized reference without uploading or submitting a task", async (t) => {
+		const h = harness(); const fetch = mockProvider(t); const photo = await largeReference(); let title = "";
+		const ctx = { ...h.ctx, hasUI: true, ui: { select: async (value: string) => { title = value; return "取消"; } } };
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}`, images: [] }, ctx);
+		const result = await generate(h, { action: "edit" }, ctx);
+		assert.equal(result.isError, true); assert.match(result.content[0].text, /cancelled/i);
+		assert.match(title, /#1.*MiB/); assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("shows original attachment indices when selected references are reordered", async (t) => {
+		const h = harness(); const fetch = mockProvider(t); const photo = await largeReference(); let title = "";
+		const ctx = { ...h.ctx, hasUI: true, ui: { select: async (value: string) => { title = value; return "取消"; } } };
+		const images = [{ data: png.toString("base64"), mimeType: "image/png" }, { data: png.toString("base64"), mimeType: "image/png" },
+			{ data: (await readFile(photo)).toString("base64"), mimeType: "image/png" }];
+		await h.hooks.get("before_agent_start")({ prompt: "fixture", images }, ctx);
+		const result = await generate(h, { action: "edit", reference_mode: "selected_current", reference_indices: [2, 0, 1] }, ctx);
+		assert.equal(result.isError, true); assert.match(title, /#3.*MiB/); assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("requires an interactive choice for an oversized reference when the host has no UI", async (t) => {
+		const h = harness(); const fetch = mockProvider(t); const photo = await largeReference();
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}`, images: [] }, h.ctx);
+		const result = await generate(h, { action: "edit" });
+		assert.equal(result.isError, true); assert.ok(result.details.decisionRequired); assert.equal(fetch.mock.callCount(), 0);
+	});
+
+	it("ignores a late UI response after the session switches", async (t) => {
+		const h = harness(); const fetch = mockProvider(t); const photo = await largeReference();
+		let ready!: () => void, reply!: (choice: string) => void;
+		const started = new Promise<void>((resolve) => { ready = resolve; });
+		const ctx = { ...h.ctx, hasUI: true, ui: { select: async () => {
+			ready(); return new Promise<string>((resolve) => { reply = resolve; });
+		} } };
+		await h.hooks.get("before_agent_start")({ prompt: `@${photo}`, images: [] }, ctx);
+		const pending = generate(h, { action: "edit" }, ctx); await started;
+		await h.hooks.get("session_before_switch")({}, ctx);
+		const result = await pending; reply("保持当前大小上传（可能失败）"); await Promise.resolve();
+		assert.equal(result.isError, true); assert.match(result.content[0].text, /cancelled/i); assert.equal(fetch.mock.callCount(), 0);
 	});
 
 	it("labels local reference preparation failures before any provider request", async (t) => {
