@@ -318,14 +318,18 @@ async function prepareGenerationReferences(
 	}
 	assertReferenceActive(signal);
 	const asyncBackend = config.genBackend === "async-task";
-	const geminiSync = !asyncBackend && config.genModelId?.startsWith("gemini-") && generationBillingProvider(config.providers[config.genProvider!]?.baseUrl ?? "") === "laozhang";
+	const chatCompletionsBackend = config.genBackend === "chat-completions";
+	const geminiSync = !asyncBackend && !chatCompletionsBackend && config.genModelId?.startsWith("gemini-")
+		&& generationBillingProvider(config.providers[config.genProvider!]?.baseUrl ?? "") === "laozhang";
 	const maxBytes = asyncBackend ? generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024
-		: geminiSync ? 20 * 1024 * 1024 : undefined;
-	const allowed = asyncBackend ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : geminiSync ? ["image/png", "image/jpeg", "image/webp"] : undefined;
+		: geminiSync || chatCompletionsBackend ? 20 * 1024 * 1024 : undefined;
+	const allowed = asyncBackend ? ["image/png", "image/jpeg", "image/webp", "image/gif"]
+		: geminiSync || chatCompletionsBackend ? ["image/png", "image/jpeg", "image/webp"] : undefined;
 	for (const item of prepared) if ("image" in item) {
 		if (!item.image.bytes.length) throw new Error("Reference image is empty.");
 		if (allowed && !allowed.includes(item.wireMimeType)) throw new Error(asyncBackend
-			? "APIMart reference upload format must be PNG, JPEG, WebP, or GIF." : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
+			? "APIMart reference upload format must be PNG, JPEG, WebP, or GIF."
+			: chatCompletionsBackend ? "Chat-completions references must be PNG, JPEG or WebP up to 20MB." : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
 	}
 	const oversized = prepared.filter((item): item is Extract<PreparedGenerationReference, { image: PreparedReferenceBytes }> =>
 		"image" in item && item.image.bytes.length > REFERENCE_MAX_BYTES);
@@ -355,7 +359,8 @@ async function prepareGenerationReferences(
 	}
 	assertReferenceActive(signal);
 	for (const item of prepared) if ("image" in item && (!item.image.bytes.length || (maxBytes !== undefined && item.image.bytes.length > maxBytes))) {
-		throw new Error(asyncBackend ? `APIMart reference upload must be non-empty and at most ${maxBytes! / 1024 / 1024} MB.` : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
+		throw new Error(asyncBackend ? `APIMart reference upload must be non-empty and at most ${maxBytes! / 1024 / 1024} MB.`
+			: chatCompletionsBackend ? "Chat-completions references must be PNG, JPEG or WebP up to 20MB." : "Gemini references must be PNG, JPEG or WebP up to 20MB.");
 	}
 	return { imageUrls: prepared.map((item) => {
 		if ("url" in item) return item.url;
@@ -1055,6 +1060,86 @@ export async function generateWithSync(
 		return await parseOpenAiGenResponse(res, opts.n ?? 1, config.outputDir, opts.filename ?? "generated-image", opts.onUsage, signal, config.proxyUrl, readBilling(res));
 	} catch (error) {
 		throw wrapGenerationStage("image generation", generationUrl, error);
+	}
+}
+
+function chatCompletionImageUrl(value: unknown): string | undefined {
+	if (typeof value === "string") return value;
+	if (!value || typeof value !== "object") return undefined;
+	const imageUrl = (value as { image_url?: unknown }).image_url;
+	if (typeof imageUrl === "string") return imageUrl;
+	return imageUrl && typeof imageUrl === "object" && typeof (imageUrl as { url?: unknown }).url === "string"
+		? (imageUrl as { url: string }).url : undefined;
+}
+
+/**
+ * CPA's Gemini image models use its OpenAI-compatible chat endpoint rather
+ * than the OpenAI Images API. CPA returns generated images in
+ * choices[].message.images[].image_url, so this backend deliberately keeps
+ * the request body to the chat-compatible prompt/reference shape.
+ */
+export async function generateWithChatCompletions(
+	config: EffectiveGenConfig,
+	opts: SyncGenerationOptions,
+	signal?: AbortSignal,
+): Promise<string[]> {
+	const prov = config.providers[config.genProvider!];
+	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
+	validateGenerationLimits({ ...config, genBackend: "chat-completions" }, opts);
+	const params = generationRequestParams({ ...config, genBackend: "chat-completions" }, opts);
+	void generationOutputOptions(config.genModelId!, opts);
+	if (params.size || params.resolution || params.quality) {
+		throw new Error("CPA chat-completions image generation currently accepts prompt and reference images only; clear size, resolution, and quality before retrying.");
+	}
+	const prepared = await prepareGenerationReferences({ ...config, genBackend: "chat-completions" }, opts, signal);
+	opts = { ...opts, imageUrls: prepared.imageUrls, referenceInputs: undefined };
+	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
+	const baseUrl = prov.baseUrl.endsWith("/") ? prov.baseUrl : prov.baseUrl + "/";
+	const requestUrl = new URL("chat/completions", baseUrl);
+	const startedAt = Date.now();
+	const billing: ImageGenerationBilling = {
+		status: "unavailable", currency: "USD", startedAt, requestedImages: opts.n ?? 1, reason: "unsupported-provider",
+	};
+	const headers: Record<string, string> = { "content-type": "application/json" };
+	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+	const content = opts.imageUrls?.length
+		? [{ type: "text", text: opts.prompt }, ...opts.imageUrls.map((url) => ({ type: "image_url", image_url: { url } }))]
+		: opts.prompt;
+	const payload = { model: config.genModelId, messages: [{ role: "user", content }] };
+	opts.onParams?.(params);
+	try {
+		const res = await fetchGeneration(requestUrl, { method: "POST", headers, body: JSON.stringify(payload), signal }, "generation", config.proxyUrl);
+		const text = await res.text().catch((error) => {
+			if (res.ok) notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined, config.genModelId), billing);
+			throw error;
+		});
+		if (!res.ok) throw new Error(`CPA chat completions failed (${res.status}): ${text.slice(0, 300)}`);
+		let json: any;
+		try { json = text ? JSON.parse(text) : {}; }
+		catch (error) {
+			notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined, config.genModelId), billing);
+			throw error;
+		}
+		const imageUrls = (Array.isArray(json?.choices) ? json.choices : [])
+			.flatMap((choice: any) => Array.isArray(choice?.message?.images) ? choice.message.images : [])
+			.map(chatCompletionImageUrl)
+			.filter((url: unknown): url is string => typeof url === "string" && (/^data:image\//i.test(url) || /^https?:\/\//i.test(url)));
+		notifyUsage(opts.onUsage, normalizeImageGenerationUsage(undefined, config.genModelId), { ...billing, returnedImages: imageUrls.length });
+		if (!imageUrls.length) throw new Error("CPA chat completions returned no image in choices[].message.images.");
+		const files: string[] = [];
+		for (const imageUrl of imageUrls.slice(0, opts.n ?? 1)) {
+			if (/^data:/i.test(imageUrl)) {
+				const { bytes } = dataUriToBytes(imageUrl);
+				if (!bytes.length) throw new Error("CPA returned an empty image.");
+				try { files.push(await saveImageBytes(config.outputDir, opts.filename ?? (opts.imageUrls?.length ? "edited-image" : "generated-image"), bytes, sniffImageExt(bytes, ".png"))); }
+				catch (error) { throw new GenerationStageError("image file save", "local output directory", error); }
+			} else {
+				files.push(await downloadToFile(imageUrl, config.outputDir, opts.filename ?? (opts.imageUrls?.length ? "edited-image" : "generated-image"), signal, config.proxyUrl));
+			}
+		}
+		return files;
+	} catch (error) {
+		throw wrapGenerationStage(opts.imageUrls?.length ? "image edit" : "image generation", requestUrl, error);
 	}
 }
 

@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import {
 	collectGenerationReferences,
 	generateWithAsyncTask,
+	generateWithChatCompletions,
 	generateWithSync,
 	MAX_GEN_CALLS_PER_TURN,
 	readGeneratedImageContent,
@@ -25,7 +26,7 @@ import { latestGenerationReceipts } from "../billing.ts";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 
-const RUNTIME_REVISION = "independent-tasks-1";
+const RUNTIME_REVISION = "independent-tasks-2";
 
 interface SessionImageState {
 	scopeId: string;
@@ -136,7 +137,7 @@ export default function activate(pi: any) {
 			await scheduleBilling(ctx);
 		}
 		pi.appendEntry("image-generation-runtime", {
-			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true,
+			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true, chatCompletionsImage: true,
 		});
 	});
 	function stopSession(_event: unknown, ctx: ExtensionContext) {
@@ -417,6 +418,25 @@ export default function activate(pi: any) {
 						},
 						executionSignal,
 					);
+				} else if (config.genBackend === "chat-completions") {
+					files = await generateWithChatCompletions(
+						config,
+						{
+							...execution,
+							prompt: params.prompt,
+							size: params.size,
+							resolution: params.resolution,
+							quality: params.quality,
+							background: params.background,
+							output_format: params.output_format,
+							output_compression: params.output_compression,
+							onUsage,
+							n: params.n,
+							referenceInputs,
+							filename: params.filename,
+						},
+						executionSignal,
+					);
 				} else {
 					files = await generateWithSync(
 						config,
@@ -533,6 +553,8 @@ export default function activate(pi: any) {
 				let files: string[];
 				if (config.genBackend === "async-task") {
 					files = await generateWithAsyncTask(config, { prompt, onUsage, owner: await sessionOwner(cmdCtx) }, cmdCtx.signal);
+				} else if (config.genBackend === "chat-completions") {
+					files = await generateWithChatCompletions(config, { prompt, onUsage }, cmdCtx.signal);
 				} else {
 					files = await generateWithSync(config, { prompt, onUsage }, cmdCtx.signal);
 				}

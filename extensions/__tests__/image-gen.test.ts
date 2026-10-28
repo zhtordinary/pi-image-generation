@@ -8,6 +8,7 @@ import {
 	extForMime,
 	GenerationPendingError,
 	generateWithAsyncTask,
+	generateWithChatCompletions,
 	generateWithSync,
 	generationCapabilities,
 	imageFilenameStem,
@@ -337,6 +338,20 @@ describe("resolveEffectiveConfig", () => {
 		assert.equal(config.genQuality, "max");
 	});
 
+	it("uses a provider chat-completions backend over a legacy session registry value", async (t) => {
+		const configPath = join(agentDir, "image-generation.json");
+		await writeFile(configPath, JSON.stringify({ providers: {
+			cpa: { baseUrl: "https://fixture.invalid/v1", backend: "chat-completions", models: ["gemini-3.1-flash-image"] },
+		} }));
+		t.after(() => rm(configPath, { force: true }));
+		const config = resolveEffectiveConfig([{ type: "custom", customType: "image-generation-config", data: {
+			genProvider: "cpa", genModelId: "gemini-3.1-flash-image", genBackend: "registry",
+		} }], agentDir);
+		assert.equal(config.genBackend, "chat-completions");
+		assert.ok(generationCapabilities("chat-completions", "gemini-3.1-flash-image"));
+		assert.equal(generationCapabilities("chat-completions", "gpt-image-2.5-flare"), undefined);
+	});
+
 	it("defaults genEnabled to off when missing", () => {
 		const config = resolveEffectiveConfig([], "/tmp");
 		assert.equal(config.genEnabled, "off");
@@ -496,6 +511,36 @@ describe("GPT Image 2.5 sync requests", () => {
 		}
 		assert.equal(fetch.mock.callCount(), 0);
 	});
+});
+
+describe("CPA chat-completions image requests", () => {
+	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	for (const edit of [false, true]) {
+		it(`${edit ? "sends reference images for editing" : "sends a text prompt"} and saves CPA message.images`, async (t) => {
+			const outputDir = await mkdtemp(join(tmpdir(), "pi-cpa-chat-image-"));
+			t.after(() => rm(outputDir, { recursive: true, force: true }));
+			const reference = `data:image/png;base64,${png.toString("base64")}`;
+			t.mock.method(globalThis, "fetch", async (url, init) => {
+				assert.equal(String(url), "https://fixture.invalid/v1/chat/completions");
+				assert.equal((init?.headers as Record<string, string>).authorization, "Bearer fixture-key");
+				const body = JSON.parse(init?.body as string);
+				assert.equal(body.model, "gemini-3.1-flash-image");
+				assert.equal(body.messages[0].role, "user");
+				if (edit) {
+					assert.equal(body.messages[0].content[0].text, "edit this image");
+					assert.equal(body.messages[0].content[1].image_url.url, reference);
+				} else {
+					assert.equal(body.messages[0].content, "make an image");
+				}
+				return Response.json({ choices: [{ message: { content: null, images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] } }] });
+			});
+			const files = await generateWithChatCompletions({ genEnabled: "on", genProvider: "cpa", genModelId: "gemini-3.1-flash-image", outputDir,
+				providers: { cpa: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key", backend: "chat-completions" } } },
+				{ prompt: edit ? "edit this image" : "make an image", ...(edit ? { imageUrls: [reference] } : {}) });
+			assert.equal(files.length, 1);
+			assert.deepEqual(await readFile(files[0]), png);
+		});
+	}
 });
 
 describe("image usage persistence", () => {

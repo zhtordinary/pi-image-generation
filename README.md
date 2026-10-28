@@ -39,9 +39,10 @@ Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置�
 - **`generation_task` Agent Tool**: Inspect and recover an original asynchronous task without another paid generation request.
 - **`/imagine <prompt>` Command**: CLI command to quickly generate images to the output directory.
 - **`/image-gen on|off` Command**: Session switch for image generation.
-- **Dual Protocols**:
+- **Image Protocols**:
   - `async-task`: APIMart asynchronous task submission, status polling, and image downloading.
   - `sync`: OpenAI-compatible synchronous `/v1/images/generations` and multipart `/v1/images/edits`.
+  - `chat-completions`: CPA-compatible `/v1/chat/completions` image generation. CPA returns data-URI images in `choices[].message.images[]`; the backend supports `gemini-3.1-flash-image` prompt generation and reference editing.
 - **Reader Integration**:
   - Full seamless backward compatibility with Pi-Web Reader's `/api/image-gen` endpoint.
   - Honors `vision-proxy-config` and `image-generation-config` session entries.
@@ -77,6 +78,24 @@ Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置�
 
 `gpt-image-2` 正常支持生图。对未暴露背景/格式控制字段的后端，`background=auto/opaque`、默认或显式 PNG 及 PNG 的压缩值会自动省略，不会阻止生成或切换模型；显式透明背景、JPEG/WebP 等非默认要求若无法兑现，会报告具体选项，而不是静默忽略。APIMart 本地参考图统一先上传为 URL：GPT Image 2 最多 15 张、Official 与 2.5 最多 16 张、Gemini 最多 14 张。GPT Image 2、Gemini Flash/Pro 的 n 只能为 1；Official 与 Lite 可为 1–4。Flash 本地上传不超过 10 MB。
 
+## CPA Gemini image backend
+
+Configure a Provider with `backend: "chat-completions"` when the gateway exposes Gemini image output through the OpenAI-compatible chat endpoint:
+
+```json
+{
+  "providers": {
+    "CPA Gemini Image": {
+      "baseUrl": "http://gateway.example/v1",
+      "backend": "chat-completions",
+      "models": ["gemini-3.1-flash-image"]
+    }
+  }
+}
+```
+
+The backend sends a normal `messages` request. Text-only generation uses a string content value; editing uses a content array containing text and `image_url` data URIs. It reads the returned `message.images[].image_url.url`, saves the data URI or downloads an HTTP result, and records usage as unavailable when CPA does not provide auditable image-token usage. Size, resolution, quality, background, and output-format controls are intentionally rejected until CPA documents a stable chat-completions parameter contract.
+
 ## GPT Image 2.5
 
 - `gpt-image-2.5-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare`：快速日常生成。两者支持生成与多图编辑。协议由服务商决定：APIMart 使用 `async-task`（上传参考图、提交任务、轮询、下载）；OpenAI 兼容 Images API 使用 `sync`。
@@ -100,4 +119,4 @@ Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置�
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-1`。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-2`，包含 CPA chat-completions 生图后端。

@@ -4,7 +4,11 @@ import { homedir } from "node:os";
 
 export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
 
-export type GenerationBackend = "sync" | "async-task";
+export type GenerationBackend = "sync" | "async-task" | "chat-completions";
+
+export function isGenerationBackend(value: unknown): value is GenerationBackend {
+	return value === "sync" || value === "async-task" || value === "chat-completions";
+}
 
 export interface GenModelCatalogConfig extends Partial<GenerationCapabilities> {
 	id?: string;
@@ -14,6 +18,8 @@ export interface GenModelCatalogConfig extends Partial<GenerationCapabilities> {
 export interface GenProviderConfig {
 	baseUrl: string;
 	apiKey?: string;
+	/** Provider request protocol. Omitted values keep the legacy sync/async inference. */
+	backend?: GenerationBackend;
 	models?: (string | (GenModelCatalogConfig & { id: string }))[];
 }
 
@@ -183,7 +189,7 @@ GEN_CAPABILITIES["gemini-3.1-flash-lite-image"].backends = ["sync", "async-task"
 function normalizeCatalogEntry(entry: unknown, existing?: GenerationCapabilities): GenerationCapabilities | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
 	const e = entry as Record<string, unknown>;
-	const declaredBackends = Array.isArray(e.backends) ? e.backends.filter((b): b is GenerationBackend => b === "sync" || b === "async-task") : [];
+	const declaredBackends = Array.isArray(e.backends) ? e.backends.filter(isGenerationBackend) : [];
 	const inferredBackends: GenerationBackend[] = Array.isArray(e.backends) && e.backends.length
 		? ["sync"]
 		: ((Array.isArray(e.resolutions) && e.resolutions.length) || (Array.isArray(e.ratios) && e.ratios.length)) ? ["async-task"] : ["sync"];
@@ -243,12 +249,16 @@ export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: s
 	return catalog;
 }
 
+const CHAT_COMPLETIONS_IMAGE_MODELS = new Set(["gemini-3.1-flash-image"]);
+
 export function generationCapabilities(backend: GenerationBackend, modelId: string, agentDir?: string): GenerationCapabilities | undefined {
 	const dynamicCatalog = loadDynamicModelCatalog(agentDir);
 	const cap = dynamicCatalog[modelId];
-	if (!cap || !cap.backends.includes(backend)) return undefined;
-	if (backend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
-	return isGptImage25(modelId) && backend === "async-task"
+	const capabilityBackend = backend === "chat-completions" ? "sync" : backend;
+	if (!cap || !cap.backends.includes(capabilityBackend)) return undefined;
+	if (backend === "chat-completions" && !CHAT_COMPLETIONS_IMAGE_MODELS.has(modelId)) return undefined;
+	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
+	return isGptImage25(modelId) && capabilityBackend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
 }
@@ -419,20 +429,24 @@ export function resolveEffectiveConfig(
 		?? globalGenFile.defaultModelId
 		?? (globalLegacyFile.genModelId as string);
 
-	// APIMart uses its task protocol even when the model also has a native sync API.
-	let genBackend = genProvider === "apimart" ? "async-task" : (sessionCfg.genBackend as GenerationBackend);
+	// Provider backend is authoritative; session/default values remain compatible
+	// with the legacy registry/apimart names and older session entries.
+	const providerBackend = genProvider && isGenerationBackend(providers[genProvider]?.backend)
+		? providers[genProvider]!.backend
+		: undefined;
+	let genBackend: GenerationBackend | string | undefined = genProvider === "apimart"
+		? "async-task"
+		: providerBackend ?? sessionCfg.genBackend;
+	if (genBackend === "apimart") genBackend = "async-task";
+	if (genBackend === "registry") genBackend = "sync";
+	if (!isGenerationBackend(genBackend)) genBackend = undefined;
 	if (!genBackend && genModelId && GEN_CAPABILITIES[genModelId]?.backends?.length) {
 		genBackend = GEN_CAPABILITIES[genModelId].backends[0];
 	}
 	if (!genBackend) {
-		genBackend = globalGenFile.defaultBackend
-			?? (globalLegacyFile.genBackend as GenerationBackend);
-	}
-
-	if ((genBackend as string) === "apimart") genBackend = "async-task";
-	if ((genBackend as string) === "registry") genBackend = "sync";
-	if (!genBackend) {
-		genBackend = genProvider === "apimart" ? "async-task" : "sync";
+		const configuredDefault = globalGenFile.defaultBackend
+			?? (globalLegacyFile.genBackend as unknown);
+		genBackend = isGenerationBackend(configuredDefault) ? configuredDefault : genProvider === "apimart" ? "async-task" : "sync";
 	}
 
 	// Switch state: session > shared default > local default > off.
