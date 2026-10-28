@@ -88,6 +88,7 @@ describe("generation-only tool routing", () => {
 		for (const pattern of [/style transfer/i, /redraw/i, /image-producing Skill/i,
 			/reading.*preparation/i, /prompt-only/i, /successful.*saved/i]) assert.match(text, pattern);
 		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image", "generation_task"]);
+		assert.equal(h.tool.parameters.properties.version, undefined);
 		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
 	});
 

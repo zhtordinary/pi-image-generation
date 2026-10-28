@@ -28,7 +28,7 @@ Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置�
 
 ## 参数解释
 
-模型和开关支持明确的项目、会话范围。尺寸、分辨率与质量遵循会话覆盖 > 项目设置 > 全局设置 > 工具参数；会话 `genOptionsUnset` 让指定字段跟随工具请求。未指定的最终选项由供应商决定。
+模型、模型变体和开关属于明确的项目、会话配置。`generate_image` 只表达生成/编辑意图，不在单次调用中选择模型变体；需要 GPT Image 2.5 Ext 的 `flare` / `sunburst` 时，通过 Reader 设置或 Session 配置设置 `genModelId` 与 `genVersion`。尺寸、分辨率与质量遵循会话覆盖 > 项目设置 > 全局设置 > 工具参数；会话 `genOptionsUnset` 让指定字段跟随工具请求。未指定的最终选项由供应商决定。
 
 `generate_image` 在提交前通过工具进度报告最终参数、来源及能力归一化；结果的 `details.effectiveParams` 和任务记录保存同一份解释。Reader 设置 API 返回 `parameterSources`，无需在前端重算优先级。原任务恢复使用提交时冻结的端点、模型和输出目录；当前配置更换端点时拒绝把凭据发给不同地址。
 

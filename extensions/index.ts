@@ -214,6 +214,7 @@ export default function activate(pi: any) {
 			"Current references are ordered attachments first, then explicit @local-image paths in user-text order. Use auto_current for one reference, all_current for multiple references, or selected_current with reference_indices for a subset. auto_current reuses the most recent reference turn for a text-only retry.",
 			"Use image_urls only for explicitly supplied local paths or http(s) URLs. Do not combine it with automatic reference selection or infer paths from image content. Local reference files are read only when this tool is called.",
 			"Reader-selected size, resolution, and quality are authoritative when set; tool arguments fill unset values. The runtime normalizes optional parameters against the configured backend/model.",
+			"Model and variant selection belong to Reader/session configuration, not this per-call tool. Set genModelId (and genVersion only for gpt-image-2.5-ext) in Reader settings; do not pass a version field to generate_image.",
 			"A pending response means only that foreground waiting ended. Use generation_task to inspect or recover the original task; do not submit another paid image. A successful recovery returns saved images without regenerating them.",
 			"When providing filename, use a short human-readable label in the user's language; Chinese and other Unicode labels are supported. Do not include an extension or timestamp; the runtime adds a readable timestamp and a numeric collision suffix only when needed.",
 			"Report generation as complete only after a successful tool result with saved image files. Display the saved image using the exact returned Markdown image link, not just a plain download link or bare path. If this tool was not called or returned an error, say no generated image was delivered instead of claiming success.",
@@ -241,7 +242,6 @@ export default function activate(pi: any) {
 			resolution: Type.Optional(Type.String({
 				description: "Optional output resolution tier when supported (e.g. 1k, 2k, or 4k).",
 			})),
-			version: Type.Optional(Type.Union([Type.Literal("flare"), Type.Literal("sunburst")], { description: "GPT Image 2.5 Ext version. Reader-selected version is authoritative; other models reject this parameter." })),
 			quality: Type.Optional(Type.Union([
 				Type.Literal("auto"),
 				Type.Literal("low"),
@@ -366,7 +366,6 @@ export default function activate(pi: any) {
 							prompt: params.prompt,
 							size: params.size,
 							resolution: params.resolution,
-							version: params.version,
 							quality: params.quality,
 							background: params.background,
 							output_format: params.output_format,
@@ -386,7 +385,6 @@ export default function activate(pi: any) {
 							prompt: params.prompt,
 							size: params.size,
 							resolution: params.resolution,
-							version: params.version,
 							quality: params.quality,
 							background: params.background,
 							output_format: params.output_format,
