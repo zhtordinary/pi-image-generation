@@ -96,7 +96,7 @@ export class GenerationTaskStore {
 			try { await file.writeFile(JSON.stringify({ ...task, updatedAt: Date.now() }) + "\n"); await file.sync(); }
 			finally { await file.close(); }
 			await rename(temp, target);
-			const directory = await open(this.directory, "r");
+			const directory = await open(this.directory, process.platform === "win32" ? "r+" : "r");
 			try { await directory.sync(); } finally { await directory.close(); }
 		} finally { await unlink(temp).catch((e) => { if (e.code !== "ENOENT") throw e; }); }
 	}
