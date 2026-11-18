@@ -88,21 +88,25 @@ export interface ResolvedGenerationParams {
 
 // ── Capability Table ───────────────────────────────────────────────────────
 // Sources: OpenAI image-generation guide, APIMart and laozhang docs (2026-10-26).
-const GPT_IMAGE_25: GenerationCapabilities = {
+const GPT_IMAGE_OPENAI: GenerationCapabilities = {
 	backends: ["sync", "async-task"],
 	pixelSizes: ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"],
 	qualities: ["auto", "low", "medium", "high", "xhigh", "max"],
 	maxImages: 4, maxReferences: 16,
 	note: "OpenAI Images API；自定义像素尺寸，超过 2560×1440 总像素为实验性输出；按实际 token 计费",
 };
+const GPT_IMAGE_26: GenerationCapabilities = { ...GPT_IMAGE_OPENAI, backends: ["sync"] };
 
-export function isGptImage25(modelId: string): boolean {
-	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare";
+export function isGptImageOfficial(modelId: string): boolean {
+	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare"
+		|| modelId === "gpt-image-2.6-sunburst" || modelId === "gpt-image-2.6-flare";
 }
 
 export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
-	"gpt-image-2.5-sunburst": { ...GPT_IMAGE_25, note: `高质量与精确编辑 · ${GPT_IMAGE_25.note}` },
-	"gpt-image-2.5-flare": { ...GPT_IMAGE_25, note: `快速日常生图 · ${GPT_IMAGE_25.note}` },
+	"gpt-image-2.5-sunburst": { ...GPT_IMAGE_OPENAI, note: `高质量与精确编辑 · ${GPT_IMAGE_OPENAI.note}` },
+	"gpt-image-2.5-flare": { ...GPT_IMAGE_OPENAI, note: `快速日常生图 · ${GPT_IMAGE_OPENAI.note}` },
+	"gpt-image-2.6-sunburst": { ...GPT_IMAGE_26, note: `高质量与精确编辑 · ${GPT_IMAGE_26.note}` },
+	"gpt-image-2.6-flare": { ...GPT_IMAGE_26, note: `快速日常生图 · ${GPT_IMAGE_26.note}` },
 	"gpt-image-2": {
 		backends: ["async-task"], maxImages: 1, maxReferences: 15,
 		ratios: ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "21:9", "9:21"],
@@ -263,7 +267,7 @@ export function generationCapabilities(backend: GenerationBackend, modelId: stri
 		return { ...cap, ratios: undefined, pixelSizes: undefined, resolutions: undefined, qualities: undefined };
 	}
 	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
-	return isGptImage25(modelId) && capabilityBackend === "async-task"
+	return isGptImageOfficial(modelId) && capabilityBackend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
 }
@@ -291,7 +295,7 @@ export function resolveGenParams(
 
 	if (size) {
 		// A model switch can leave a ratio default inherited from the async backend.
-		if (backend === "sync" && isGptImage25(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
+		if (backend === "sync" && isGptImageOfficial(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
 			adjustments.push({ parameter: "size", requested: size, resolved: "auto" });
 			size = "auto";
 		}
@@ -302,7 +306,7 @@ export function resolveGenParams(
 		} else if (["gpt-image-2", "gpt-image-2-official"].includes(modelId) && /^\d+x\d+$/.test(size)) {
 			const [width, height] = size.split("x").map(Number);
 			if (!width || !height || Math.max(width, height) > 3840 || width * height > 8294400) throw new Error("GPT Image 2 pixel size exceeds the provider bounds.");
-		} else if (isGptImage25(modelId)) {
+		} else if (isGptImageOfficial(modelId)) {
 			const dimensions = /^(\d+)x(\d+)$/.exec(size);
 			const width = Number(dimensions?.[1]);
 			const height = Number(dimensions?.[2]);
@@ -310,7 +314,7 @@ export function resolveGenParams(
 				|| Math.max(width, height) > 3840 || Math.min(width, height) <= 0
 				|| Math.max(width, height) / Math.min(width, height) > 3
 				|| width * height < 655360 || width * height > 8294400) {
-				throw new Error("GPT Image 2.5 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
+				throw new Error("GPT Image 2.5/2.6 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
 			}
 		} else {
 			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];
@@ -531,7 +535,10 @@ export function clearSessionGenOptions(existing: Record<string, unknown>, fields
 	next.genOptionsUnset = [...unset];
 	return next;
 }
-export const OPENAI_IMAGE_MODELS = ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"];
+export const OPENAI_IMAGE_MODELS = [
+	"gpt-image-2.5-sunburst", "gpt-image-2.5-flare",
+	"gpt-image-2.6-sunburst", "gpt-image-2.6-flare",
+];
 export function genProviderModels(provider: GenProviderConfig): string[] {
 	const models = (provider.models ?? []).map((model) => typeof model === "string" ? model : model.id ?? "").filter(Boolean);
 	try {

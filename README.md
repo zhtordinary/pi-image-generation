@@ -96,14 +96,13 @@ Configure a Provider with `backend: "chat-completions"` when the gateway exposes
 
 The backend sends a normal `messages` request. Text-only generation uses a string content value; editing uses a content array containing text and `image_url` data URIs. It reads the returned `message.images[].image_url.url`, saves the data URI or downloads an HTTP result, and records usage as unavailable when CPA does not provide auditable image-token usage. Size, resolution, quality, background, and output-format controls are not exposed for this backend; stale size, resolution, or quality values are normalized away before the request.
 
-## GPT Image 2.5
+## GPT Image 2.5 / 2.6
 
-- `gpt-image-2.5-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare`：快速日常生成。两者支持生成与多图编辑。协议由服务商决定：APIMart 使用 `async-task`（上传参考图、提交任务、轮询、下载）；OpenAI 兼容 Images API 使用 `sync`。
-- `quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`。OpenAI 兼容同步 `size`：`auto` 或像素尺寸；两边为 16 的倍数、最长边 ≤3840、长短边比 ≤3、总像素 655360–8294400。超过 2560×1440 总像素的输出为实验性。APIMart 还支持 `3:4` 等比例与 `1k` / `2k` / `4k` 分辨率档。
-- 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；实际发送字段按后端能力处理，默认输出选项不会限制旧模型生图。工具保持每次 1–4 张，不新增流式返回。
-- APIMart 的本地参考图通过 `/v1/uploads/images` 上传后使用返回的 HTTP(S) URL，每张不超过 20 MB；GPT Image 2 最多 15 张、2.5 最多 16 张。服务商临时保存参考图 72 小时；插件只在实际调用生图工具时上传，上传失败不会继续提交生成任务。协议来源：[APIMart GPT Image 2.5](https://docs.apimart.ai/en/api-reference/images/gpt-image-2.5/generation)、[参考图上传](https://docs.apimart.ai/en/api-reference/uploads/images)。
-- 不向 2.5 发送 `response_format` 或 `input_fidelity`。返回 base64 图片按实际内容保存；旧兼容网关保留原有请求格式。
-- 官方 token 单价与参数来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。生图用量通过 `image-generation-usage` 会话记录进入 Reader 的共享计费链路；文本/图片 token 分开计价，价格由统一 `genai-prices` 提供。供应商确认的实际扣款优先于 token 估算；缺少实际金额及可验证 usage 时显示费用未知。
+- `gpt-image-2.5-sunburst` / `gpt-image-2.6-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare` / `gpt-image-2.6-flare`：快速日常生成。当前 CPA 网关已验证四个精确模型 ID，Reader 通过 OpenAI 兼容 Images API 的 `sync` 后端调用。
+- `quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`。同步 `size`：`auto` 或像素尺寸；两边为 16 的倍数、最长边 ≤3840、长短边比 ≤3、总像素 655360–8294400。超过 2560×1440 总像素的输出为实验性。
+- 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；工具保持每次 1–4 张。
+- 参考图编辑使用 Images API 的 multipart `images[]` 字段；返回 base64 图片按实际内容保存。2.6 不复用 APIMart 的 `async-task`/版本参数契约，未确认的第三方线路不自动加入 2.6。
+- 官方参数与价格来源：[Image generation](https://developers.openai.com/api/docs/guides/image-generation)、[Pricing](https://developers.openai.com/api/docs/pricing#image-generation)。生图用量通过 `image-generation-usage` 会话记录进入 Reader 的共享计费链路；供应商确认的实际扣款优先于 token 估算。
 
 ## 实际扣费与自动对账
 
@@ -119,4 +118,4 @@ The backend sends a normal `messages` request. Text-only generation uses a strin
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-3`，包含 CPA chat-completions 生图参数能力修复。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-4`，包含 CPA chat-completions 生图参数能力修复和 GPT Image 2.6 接入。

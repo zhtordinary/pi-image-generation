@@ -59,7 +59,7 @@ describe("image output filenames", () => {
 });
 
 describe("resolveGenParams", () => {
-	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"]) {
 		it(`${model}: accepts custom dimensions and new quality tiers`, () => {
 			for (const quality of ["auto", "low", "medium", "high", "xhigh", "max"]) {
 				const result = resolveGenParams(model, "1536x864", "4k", quality, undefined, undefined, undefined, "sync");
@@ -80,7 +80,7 @@ describe("resolveGenParams", () => {
 		});
 		it(`${model}: rejects invalid custom dimensions rather than silently downgrading`, () => {
 			for (const size of ["16:9", "1025x1024", "512x512", "3840x3840", "4096x1024", "3072x512", "0x1024", "banana"]) {
-				assert.throws(() => resolveGenParams(model, undefined, undefined, undefined, size, undefined, undefined, "sync"), /GPT Image 2.5 size/);
+				assert.throws(() => resolveGenParams(model, undefined, undefined, undefined, size, undefined, undefined, "sync"), /GPT Image 2\.5\/2\.6 size/);
 			}
 		});
 	}
@@ -382,9 +382,9 @@ describe("resolveGenerationReferences", () => {
 	});
 });
 
-describe("GPT Image 2.5 sync requests", () => {
+describe("GPT Image 2.5/2.6 sync requests", () => {
 	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+	for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"]) {
 		for (const edit of [false, true]) {
 			it(`${model}: ${edit ? "multipart edit" : "JSON generation"} sends supported fields and saves base64 output`, async (t) => {
 				const outputDir = await mkdtemp(join(tmpdir(), "pi-image-gen-output-"));
@@ -454,7 +454,7 @@ describe("GPT Image 2.5 sync requests", () => {
 					}
 					return Response.json({ data: [{ b64_json: png.toString("base64") }] });
 				});
-				for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"]) {
+				for (const model of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"]) {
 					for (const output_compression of [0, 90]) {
 						const files = await generateWithSync({
 							genEnabled: "on", genProvider: "fixture", genModelId: model, outputDir,
@@ -465,7 +465,7 @@ describe("GPT Image 2.5 sync requests", () => {
 						assert.equal(files.length, 1);
 					}
 				}
-				assert.equal(fetch.mock.callCount(), 4);
+				assert.equal(fetch.mock.callCount(), 8);
 			});
 		}
 	}

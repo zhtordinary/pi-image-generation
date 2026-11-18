@@ -26,7 +26,7 @@ import { latestGenerationReceipts } from "../billing.ts";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 
-const RUNTIME_REVISION = "independent-tasks-3";
+const RUNTIME_REVISION = "independent-tasks-4";
 
 interface SessionImageState {
 	scopeId: string;
