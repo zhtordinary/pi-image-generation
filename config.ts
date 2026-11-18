@@ -5,14 +5,14 @@ import { homedir } from "node:os";
 export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
 
 export type GenerationBackend = "sync" | "async-task" | "chat-completions";
-export type GenerationProtocol = "openai-images" | "chat-completions";
+export type GenerationProtocol = "openai-images" | "apimart-images" | "chat-completions";
 
 export function isGenerationBackend(value: unknown): value is GenerationBackend {
 	return value === "sync" || value === "async-task" || value === "chat-completions";
 }
 
 export function isGenerationProtocol(value: unknown): value is GenerationProtocol {
-	return value === "openai-images" || value === "chat-completions";
+	return value === "openai-images" || value === "apimart-images" || value === "chat-completions";
 }
 
 export interface GenModelCatalogConfig extends Partial<GenerationCapabilities> {
@@ -33,6 +33,7 @@ export interface GenConfigFile {
 	defaultProvider?: string;
 	defaultModelId?: string;
 	defaultBackend?: GenerationBackend;
+	modelProtocols?: Record<string, GenerationProtocol>;
 	providers?: Record<string, GenProviderConfig>;
 	models?: Record<string, GenModelCatalogConfig> | (GenModelCatalogConfig & { id: string })[];
 }
@@ -231,7 +232,22 @@ function mergeCatalogSource(target: Record<string, GenerationCapabilities>, sour
 	}
 }
 
-export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: string): Record<string, GenerationCapabilities> {
+function applyConfiguredProtocols(
+	catalog: Record<string, GenerationCapabilities>,
+	protocols: unknown,
+	providerName: string | undefined,
+): void {
+	if (!providerName || !protocols || typeof protocols !== "object") return;
+	const prefix = `${providerName}/`;
+	for (const [key, protocol] of Object.entries(protocols as Record<string, unknown>)) {
+		if (!isGenerationProtocol(protocol)) continue;
+		const modelId = key.startsWith(prefix) ? key.slice(prefix.length) : key.includes("/") ? undefined : key;
+		if (!modelId || !catalog[modelId]) continue;
+		catalog[modelId] = { ...catalog[modelId], protocol };
+	}
+}
+
+export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: string, providerName?: string): Record<string, GenerationCapabilities> {
 	const catalog: Record<string, GenerationCapabilities> = { ...GEN_CAPABILITIES };
 	const globalModelsFile = readJsonSafe<unknown>(join(agentDir, "image-models.json"));
 	mergeCatalogSource(catalog, globalModelsFile);
@@ -242,6 +258,7 @@ export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: s
 			if (Array.isArray(prov.models)) mergeCatalogSource(catalog, prov.models);
 		}
 	}
+	applyConfiguredProtocols(catalog, globalGenFile.modelProtocols, providerName);
 	if (projectCwd) {
 		const projectModelsFile = readJsonSafe<unknown>(join(projectCwd, ".pi", "image-models.json"));
 		mergeCatalogSource(catalog, projectModelsFile);
@@ -252,12 +269,13 @@ export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: s
 				if (Array.isArray(prov.models)) mergeCatalogSource(catalog, prov.models);
 			}
 		}
+		applyConfiguredProtocols(catalog, projectGenFile.modelProtocols, providerName);
 	}
 	return catalog;
 }
 
-export function generationCapabilities(backend: GenerationBackend, modelId: string, agentDir?: string): GenerationCapabilities | undefined {
-	const dynamicCatalog = loadDynamicModelCatalog(agentDir);
+export function generationCapabilities(backend: GenerationBackend, modelId: string, agentDir?: string, providerName?: string): GenerationCapabilities | undefined {
+	const dynamicCatalog = loadDynamicModelCatalog(agentDir, undefined, providerName);
 	const cap = dynamicCatalog[modelId];
 	const capabilityBackend = backend === "chat-completions" ? "sync" : backend;
 	if (!cap || !cap.backends.includes(capabilityBackend)) return undefined;
@@ -268,13 +286,13 @@ export function generationCapabilities(backend: GenerationBackend, modelId: stri
 		return { ...cap, ratios: undefined, pixelSizes: undefined, resolutions: undefined, qualities: undefined };
 	}
 	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
-	return cap.protocol === "openai-images" && capabilityBackend === "async-task"
+	return ["openai-images", "apimart-images"].includes(cap.protocol ?? "") && capabilityBackend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
 }
 
-export function isOpenAiImagesModel(modelId: string, backend: GenerationBackend = "sync", agentDir?: string): boolean {
-	return generationCapabilities(backend, modelId, agentDir)?.protocol === "openai-images";
+export function isOpenAiImagesModel(modelId: string, backend: GenerationBackend = "sync", agentDir?: string, providerName?: string): boolean {
+	return generationCapabilities(backend, modelId, agentDir, providerName)?.protocol === "openai-images";
 }
 
 function matchingCapabilityValue(value: string, supported: readonly string[] | undefined): string | undefined {
@@ -290,12 +308,13 @@ export function resolveGenParams(
 	optsResolution?: string,
 	optsQuality?: string,
 	backend: GenerationBackend = "async-task",
+	providerName?: string,
 ): ResolvedGenerationParams {
 	let size = configSize ?? optsSize;
 	let resolution = configResolution ?? optsResolution;
 	let quality = configQuality ?? optsQuality;
 	const adjustments: GenerationAdjustment[] = [];
-	const cap = generationCapabilities(backend, modelId);
+	const cap = generationCapabilities(backend, modelId, undefined, providerName);
 	if (!cap) return { size, resolution, quality, adjustments };
 
 	if (size) {
@@ -554,9 +573,9 @@ export function genProviderModels(provider: GenProviderConfig): string[] {
 }
 export function generationPanelCapabilities(provider?: string, agentDir?: string, cwd?: string, backendOverride?: GenerationBackend): Record<string, GenerationCapabilities> {
 	const backend: GenerationBackend = backendOverride ?? (provider?.toLowerCase() === "apimart" ? "async-task" : "sync");
-	const catalog = loadDynamicModelCatalog(agentDir, cwd);
+	const catalog = loadDynamicModelCatalog(agentDir, cwd, provider);
 	return Object.fromEntries(Object.keys(catalog).map((model) => {
-		const cap = generationCapabilities(backend, model, agentDir) ?? catalog[model];
+		const cap = generationCapabilities(backend, model, agentDir, provider) ?? catalog[model];
 		return [model, { ...cap, resolutions: cap.resolutions ?? [] }];
 	}));
 }

@@ -321,7 +321,7 @@ async function prepareGenerationReferences(
 	const chatCompletionsBackend = config.genBackend === "chat-completions";
 	const geminiSync = !asyncBackend && !chatCompletionsBackend && config.genModelId?.startsWith("gemini-")
 		&& generationBillingProvider(config.providers[config.genProvider!]?.baseUrl ?? "") === "laozhang";
-	const maxBytes = asyncBackend ? generationCapabilities("async-task", config.genModelId!)?.maxReferenceBytes ?? 20 * 1024 * 1024
+	const maxBytes = asyncBackend ? generationCapabilities("async-task", config.genModelId!, undefined, config.genProvider)?.maxReferenceBytes ?? 20 * 1024 * 1024
 		: geminiSync || chatCompletionsBackend ? 20 * 1024 * 1024 : undefined;
 	const allowed = asyncBackend ? ["image/png", "image/jpeg", "image/webp", "image/gif"]
 		: geminiSync || chatCompletionsBackend ? ["image/png", "image/jpeg", "image/webp"] : undefined;
@@ -562,13 +562,13 @@ export function generationUsageRecorder(appendEntry: (type: string, data: unknow
 
 function validateGenerationLimits(config: EffectiveGenConfig, opts: SyncGenerationOptions): void {
 	if (config.genEnabled !== "on") throw new Error("Image generation is OFF; no paid request was sent.");
-	const cap = generationCapabilities(config.genBackend ?? "sync", config.genModelId!);
+	const cap = generationCapabilities(config.genBackend ?? "sync", config.genModelId!, undefined, config.genProvider);
 	const count = opts.n ?? 1;
 	const max = cap?.maxImages ?? 4;
 	if (!Number.isInteger(count) || count < 1 || count > max) throw new Error(config.genModelId + " accepts n=1" + (max > 1 ? "–" + max : "") + ".");
 	if (config.genModelId === "wan2.7-image-pro" && (opts.referenceInputs?.length || opts.imageUrls?.length)
 		&& (config.genResolution ?? opts.resolution)?.toLowerCase() === "4k") throw new Error("wan2.7-image-pro editing supports at most 2K; no paid request was sent.");
-	const maxReferences = cap?.maxReferences ?? (isOpenAiImagesModel(config.genModelId!) ? 16 : 15);
+	const maxReferences = cap?.maxReferences ?? (isOpenAiImagesModel(config.genModelId!, "sync", undefined, config.genProvider) ? 16 : 15);
 	if ((opts.referenceInputs?.length ?? opts.imageUrls?.length ?? 0) > maxReferences) throw new Error(config.genModelId + " accepts at most " + maxReferences + " reference images.");
 }
 
@@ -596,7 +596,7 @@ export async function reconcileGenerationReceipt(receipt: GenerationReceipt, con
 
 // ── Backend Execution ──────────────────────────────────────────────────────
 
-function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): Record<string, string | number> {
+function generationOutputOptions(modelId: string, opts: SyncGenerationOptions, providerName?: string): Record<string, string | number> {
 	if (opts.output_compression !== undefined && (
 		!Number.isInteger(opts.output_compression) || opts.output_compression < 0 || opts.output_compression > 100
 	)) {
@@ -605,7 +605,7 @@ function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): 
 	if (opts.background === "transparent" && opts.output_format === "jpeg") {
 		throw new Error("Transparent backgrounds require png or webp output.");
 	}
-	if (!isOpenAiImagesModel(modelId)) {
+	if (!isOpenAiImagesModel(modelId, "sync", undefined, providerName)) {
 		const unsupported = opts.background === "transparent" ? "transparent background"
 			: opts.output_format && opts.output_format !== "png" ? `output_format=${opts.output_format}` : undefined;
 		if (unsupported) throw new Error(`The configured backend for ${modelId} does not expose ${unsupported}. Use its default PNG/opaque output or a compatible backend.`);
@@ -636,11 +636,11 @@ export function generationTaskStore(config: EffectiveGenConfig): GenerationTaskS
 }
 export function generationRequestParams(config: EffectiveGenConfig, opts: SyncGenerationOptions & { resolution?: string }) {
 	const params = resolveGenParams(config.genModelId!, config.genSize, config.genResolution, config.genQuality,
-		opts.size, opts.resolution, opts.quality, config.genBackend ?? "async-task");
-	const versions = generationCapabilities(config.genBackend ?? "async-task", config.genModelId!)?.versions;
+		opts.size, opts.resolution, opts.quality, config.genBackend ?? "async-task", config.genProvider);
+	const versions = generationCapabilities(config.genBackend ?? "async-task", config.genModelId!, undefined, config.genProvider)?.versions;
 	const version = versions ? config.genVersion ?? opts.version ?? versions[0] : undefined;
 	if ((version && !versions?.includes(version)) || (opts.version && !versions)) throw new Error("Unsupported image model version; no paid request was sent.");
-	if (config.genBackend === "sync" && !params.size) params.size = isOpenAiImagesModel(config.genModelId!) || config.genModelId?.startsWith("gemini-") ? "auto" : "1024x1024";
+	if (config.genBackend === "sync" && !params.size) params.size = isOpenAiImagesModel(config.genModelId!, "sync", undefined, config.genProvider) || config.genModelId?.startsWith("gemini-") ? "auto" : "1024x1024";
 	return { ...params, ...(version ? { version } : {}), sources: Object.fromEntries((["size", "resolution", "quality", ...(version ? ["version" as const] : [])] as const).map((field) => {
 		const configured = ({ size: config.genSize, resolution: config.genResolution, quality: config.genQuality, version: config.genVersion })[field];
 		return [field, configured !== undefined ? config.parameterSources?.[field] ?? "config" : opts[field] !== undefined ? "tool" : "provider"];
@@ -802,7 +802,7 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
 	validateGenerationLimits({ ...config, genBackend: "async-task" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "async-task" }, opts);
-	const outputOptions = generationOutputOptions(config.genModelId!, opts);
+	const outputOptions = generationOutputOptions(config.genModelId!, opts, config.genProvider);
 	const store = generationTaskStore(config);
 	const id = generationTaskId(opts.requestKey);
 	const activeKey = `${store.directory}:${id}`;
@@ -926,7 +926,7 @@ export async function generateWithSync(
 	// Reject invalid model/options before decoding large references; a bad option must not reach the image path.
 	validateGenerationLimits({ ...config, genBackend: "sync" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "sync" }, opts);
-	const outputOptions = generationOutputOptions(config.genModelId!, opts);
+	const outputOptions = generationOutputOptions(config.genModelId!, opts, config.genProvider);
 	const prepared = await prepareGenerationReferences({ ...config, genBackend: "sync" }, opts, signal);
 	opts = { ...opts, imageUrls: prepared.imageUrls, referenceInputs: undefined };
 	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
@@ -943,6 +943,7 @@ export async function generateWithSync(
 		undefined,
 		opts.quality,
 		"sync",
+		config.genProvider,
 	);
 
 	const headers: Record<string, string> = {};
@@ -1022,7 +1023,7 @@ export async function generateWithSync(
 		for (const [key, value] of Object.entries(outputOptions)) form.append(key, String(value));
 		for (const [i, ref] of opts.imageUrls.entries()) {
 			const { bytes, mimeType } = dataUriToBytes(ref);
-			form.append(isOpenAiImagesModel(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
+			form.append(isOpenAiImagesModel(config.genModelId!, "sync", undefined, config.genProvider) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
 		}
 		const editUrl = new URL("images/edits", baseUrl);
 		try {
@@ -1042,8 +1043,8 @@ export async function generateWithSync(
 		model: config.genModelId,
 		prompt: opts.prompt,
 		n: opts.n ?? 1,
-		size: size ?? (isOpenAiImagesModel(config.genModelId!) ? "auto" : "1024x1024"),
-		...(isOpenAiImagesModel(config.genModelId!) ? {} : { response_format: "b64_json" }),
+		size: size ?? (isOpenAiImagesModel(config.genModelId!, "sync", undefined, config.genProvider) ? "auto" : "1024x1024"),
+		...(isOpenAiImagesModel(config.genModelId!, "sync", undefined, config.genProvider) ? {} : { response_format: "b64_json" }),
 		...outputOptions,
 	};
 	if (quality) payload.quality = quality;
@@ -1087,7 +1088,7 @@ export async function generateWithChatCompletions(
 	if (!prov) throw new Error(`Generation provider "${config.genProvider}" not found in image-generation.json`);
 	validateGenerationLimits({ ...config, genBackend: "chat-completions" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "chat-completions" }, opts);
-	void generationOutputOptions(config.genModelId!, opts);
+	void generationOutputOptions(config.genModelId!, opts, config.genProvider);
 	if (params.size || params.resolution || params.quality) {
 		throw new Error("CPA chat-completions image generation currently accepts prompt and reference images only; clear size, resolution, and quality before retrying.");
 	}

@@ -53,6 +53,23 @@ test("config-declared image protocols reuse a future model's declared capability
   assert.deepEqual(cap?.qualities, ["auto", "high"]);
 });
 
+test("provider-scoped protocol declarations override the shared model capability", async () => {
+  const agent = join(root, "provider-protocol-agent");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(agent, { recursive: true });
+  await writeFile(join(agent, "image-generation.json"), JSON.stringify({
+    models: { "shared-image-model": { backends: ["sync", "async-task"], pixelSizes: ["auto"], maxImages: 1, maxReferences: 2 } },
+    modelProtocols: {
+      "CPA GPT Image/shared-image-model": "openai-images",
+      "apimart/shared-image-model": "apimart-images",
+    },
+  }));
+  assert.equal(generationCapabilities("sync", "shared-image-model", agent, "CPA GPT Image")?.protocol, "openai-images");
+  assert.equal(generationCapabilities("sync", "shared-image-model", agent, "apimart")?.protocol, "apimart-images");
+  assert.equal(generationCapabilities("async-task", "shared-image-model", agent, "apimart")?.pixelSizes, undefined);
+  assert.deepEqual(generationCapabilities("async-task", "shared-image-model", agent, "apimart")?.resolutions, ["1k", "2k", "4k"]);
+});
+
 test("Ext version is explicit, respects Reader configuration and enters task identity", () => {
   const base = config("gpt-image-2.5-ext");
   assert.equal(generationRequestParams(base, { prompt: "fixture" }).version, "flare");
