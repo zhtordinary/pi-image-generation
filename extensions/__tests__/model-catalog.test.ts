@@ -37,6 +37,22 @@ test("latest and low-cost APIMart models have explicit parameter contracts", () 
   assert.equal(chat.qualities, undefined);
 });
 
+test("config-declared image protocols reuse a future model's declared capability family", async () => {
+  const agent = join(root, "protocol-agent");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(agent, { recursive: true });
+  await writeFile(join(agent, "image-generation.json"), JSON.stringify({ models: {
+    "gpt-image-2.7-sunburst": {
+      protocol: "openai-images", backends: ["sync"], pixelSizes: ["auto", "1024x1024"],
+      qualities: ["auto", "high"], maxImages: 4, maxReferences: 16,
+    },
+  } }));
+  const cap = generationCapabilities("sync", "gpt-image-2.7-sunburst", agent);
+  assert.equal(cap?.protocol, "openai-images");
+  assert.deepEqual(cap?.pixelSizes, ["auto", "1024x1024"]);
+  assert.deepEqual(cap?.qualities, ["auto", "high"]);
+});
+
 test("Ext version is explicit, respects Reader configuration and enters task identity", () => {
   const base = config("gpt-image-2.5-ext");
   assert.equal(generationRequestParams(base, { prompt: "fixture" }).version, "flare");

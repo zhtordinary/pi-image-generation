@@ -99,6 +99,7 @@ The backend sends a normal `messages` request. Text-only generation uses a strin
 ## GPT Image 2.5 / 2.6
 
 - `gpt-image-2.5-sunburst` / `gpt-image-2.6-sunburst`：高质量生成与精确编辑；`gpt-image-2.5-flare` / `gpt-image-2.6-flare`：快速日常生成。当前 CPA 网关已验证四个精确模型 ID，Reader 通过 OpenAI 兼容 Images API 的 `sync` 后端调用。
+- 模型目录通过 `models.<modelId>.protocol` 声明协议族，例如 `protocol: "openai-images"`。同一协议族的新模型只需在配置中声明协议和能力字段，不再修改模型 ID 判断代码；只有协议或返回格式变化时才需要改 Package。
 - `quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`。同步 `size`：`auto` 或像素尺寸；两边为 16 的倍数、最长边 ≤3840、长短边比 ≤3、总像素 655360–8294400。超过 2560×1440 总像素的输出为实验性。
 - 工具可设置 `background`（`auto`/`opaque`/`transparent`）、`output_format`（`png`/`jpeg`/`webp`）、`output_compression`（整数 0–100，仅对 JPEG/WebP 发送；PNG 或默认 PNG 自动忽略该字段，保持 PNG 格式）。透明背景不能使用 JPEG；工具保持每次 1–4 张。
 - 参考图编辑使用 Images API 的 multipart `images[]` 字段；返回 base64 图片按实际内容保存。2.6 不复用 APIMart 的 `async-task`/版本参数契约，未确认的第三方线路不自动加入 2.6。

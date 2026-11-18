@@ -5,9 +5,14 @@ import { homedir } from "node:os";
 export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
 
 export type GenerationBackend = "sync" | "async-task" | "chat-completions";
+export type GenerationProtocol = "openai-images" | "chat-completions";
 
 export function isGenerationBackend(value: unknown): value is GenerationBackend {
 	return value === "sync" || value === "async-task" || value === "chat-completions";
+}
+
+export function isGenerationProtocol(value: unknown): value is GenerationProtocol {
+	return value === "openai-images" || value === "chat-completions";
 }
 
 export interface GenModelCatalogConfig extends Partial<GenerationCapabilities> {
@@ -61,6 +66,7 @@ export type GenerationReference = { data: string; mimeType: string } | { path: s
 
 export interface GenerationCapabilities {
 	note?: string;
+	protocol?: GenerationProtocol;
 	backends: readonly GenerationBackend[];
 	ratios?: readonly string[];
 	pixelSizes?: readonly string[];
@@ -89,6 +95,7 @@ export interface ResolvedGenerationParams {
 // ── Capability Table ───────────────────────────────────────────────────────
 // Sources: OpenAI image-generation guide, APIMart and laozhang docs (2026-10-26).
 const GPT_IMAGE_OPENAI: GenerationCapabilities = {
+	protocol: "openai-images",
 	backends: ["sync", "async-task"],
 	pixelSizes: ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"],
 	qualities: ["auto", "low", "medium", "high", "xhigh", "max"],
@@ -96,11 +103,6 @@ const GPT_IMAGE_OPENAI: GenerationCapabilities = {
 	note: "OpenAI Images API；自定义像素尺寸，超过 2560×1440 总像素为实验性输出；按实际 token 计费",
 };
 const GPT_IMAGE_26: GenerationCapabilities = { ...GPT_IMAGE_OPENAI, backends: ["sync"] };
-
-export function isGptImageOfficial(modelId: string): boolean {
-	return modelId === "gpt-image-2.5-sunburst" || modelId === "gpt-image-2.5-flare"
-		|| modelId === "gpt-image-2.6-sunburst" || modelId === "gpt-image-2.6-flare";
-}
 
 export const GEN_CAPABILITIES: Record<string, GenerationCapabilities> = {
 	"gpt-image-2.5-sunburst": { ...GPT_IMAGE_OPENAI, note: `高质量与精确编辑 · ${GPT_IMAGE_OPENAI.note}` },
@@ -182,7 +184,7 @@ Object.assign(GEN_CAPABILITIES, {
 	"wan2.7-image": { ...STANDARD_IMAGE, resolutions: ["1K", "2K"] },
 	"wan2.7-image-pro": { ...STANDARD_IMAGE, note: "文生图最高 4K，参考图编辑最高 2K" },
 	"imagen-4.0-apimart": { ...STANDARD_IMAGE, ratios: ["16:9", "9:16"], resolutions: [], maxReferences: 0 },
-	"gemini-3.1-flash-image": { ...NANO_21, backends: ["sync"], resolutions: ["0.5K", "1K", "2K", "4K"] },
+	"gemini-3.1-flash-image": { ...NANO_21, protocol: "chat-completions", backends: ["sync"], resolutions: ["0.5K", "1K", "2K", "4K"] },
 	"gemini-3-pro-image": { ...GEN_CAPABILITIES["gemini-3-pro-image-preview"], backends: ["sync"] },
 	"gpt-image-2.5-web": { backends: ["sync"], pixelSizes: ["1024x1024", "1536x1024", "1024x1536"], qualities: [], maxImages: 1, maxReferences: 16,
 		note: "按次计费；不能指定 Flare / Sunburst，参数不同于 VIP 与官转" },
@@ -198,6 +200,7 @@ function normalizeCatalogEntry(entry: unknown, existing?: GenerationCapabilities
 		? ["sync"]
 		: ((Array.isArray(e.resolutions) && e.resolutions.length) || (Array.isArray(e.ratios) && e.ratios.length)) ? ["async-task"] : ["sync"];
 	const result: GenerationCapabilities = { ...existing, backends: declaredBackends.length ? declaredBackends : existing?.backends ?? inferredBackends };
+	if (isGenerationProtocol(e.protocol)) result.protocol = e.protocol;
 	if (typeof e.note === "string") result.note = e.note;
 	for (const key of ["ratios", "pixelSizes", "resolutions", "qualities", "versions"] as const) {
 		if (Array.isArray(e[key])) result[key] = e[key].map(String);
@@ -253,23 +256,25 @@ export function loadDynamicModelCatalog(agentDir = getAgentDir(), projectCwd?: s
 	return catalog;
 }
 
-const CHAT_COMPLETIONS_IMAGE_MODELS = new Set(["gemini-3.1-flash-image"]);
-
 export function generationCapabilities(backend: GenerationBackend, modelId: string, agentDir?: string): GenerationCapabilities | undefined {
 	const dynamicCatalog = loadDynamicModelCatalog(agentDir);
 	const cap = dynamicCatalog[modelId];
 	const capabilityBackend = backend === "chat-completions" ? "sync" : backend;
 	if (!cap || !cap.backends.includes(capabilityBackend)) return undefined;
 	if (backend === "chat-completions") {
-		if (!CHAT_COMPLETIONS_IMAGE_MODELS.has(modelId)) return undefined;
+		if (cap.protocol !== "chat-completions") return undefined;
 		// CPA's chat endpoint accepts only prompt/reference content. Keep model
 		// limits for validation, but never expose or resolve image controls.
 		return { ...cap, ratios: undefined, pixelSizes: undefined, resolutions: undefined, qualities: undefined };
 	}
 	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
-	return isGptImageOfficial(modelId) && capabilityBackend === "async-task"
+	return cap.protocol === "openai-images" && capabilityBackend === "async-task"
 		? { ...cap, pixelSizes: undefined, ratios: dynamicCatalog["gpt-image-2"]?.ratios ?? GEN_CAPABILITIES["gpt-image-2"].ratios, resolutions: ["1k", "2k", "4k"] }
 		: cap;
+}
+
+export function isOpenAiImagesModel(modelId: string, backend: GenerationBackend = "sync", agentDir?: string): boolean {
+	return generationCapabilities(backend, modelId, agentDir)?.protocol === "openai-images";
 }
 
 function matchingCapabilityValue(value: string, supported: readonly string[] | undefined): string | undefined {
@@ -295,7 +300,7 @@ export function resolveGenParams(
 
 	if (size) {
 		// A model switch can leave a ratio default inherited from the async backend.
-		if (backend === "sync" && isGptImageOfficial(modelId) && configSize !== undefined && /^\d+:\d+$/.test(size)) {
+		if (backend === "sync" && cap.protocol === "openai-images" && configSize !== undefined && /^\d+:\d+$/.test(size)) {
 			adjustments.push({ parameter: "size", requested: size, resolved: "auto" });
 			size = "auto";
 		}
@@ -306,7 +311,7 @@ export function resolveGenParams(
 		} else if (["gpt-image-2", "gpt-image-2-official"].includes(modelId) && /^\d+x\d+$/.test(size)) {
 			const [width, height] = size.split("x").map(Number);
 			if (!width || !height || Math.max(width, height) > 3840 || width * height > 8294400) throw new Error("GPT Image 2 pixel size exceeds the provider bounds.");
-		} else if (isGptImageOfficial(modelId)) {
+		} else if (cap.protocol === "openai-images") {
 			const dimensions = /^(\d+)x(\d+)$/.exec(size);
 			const width = Number(dimensions?.[1]);
 			const height = Number(dimensions?.[2]);
@@ -314,7 +319,7 @@ export function resolveGenParams(
 				|| Math.max(width, height) > 3840 || Math.min(width, height) <= 0
 				|| Math.max(width, height) / Math.min(width, height) > 3
 				|| width * height < 655360 || width * height > 8294400) {
-				throw new Error("GPT Image 2.5/2.6 size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
+				throw new Error("OpenAI Images size must be auto or WIDTHxHEIGHT: multiples of 16, edges <=3840, aspect ratio <=3:1, 655360–8294400 pixels.");
 			}
 		} else {
 			const fallback = cap.ratios?.[0] ?? cap.pixelSizes?.[0];

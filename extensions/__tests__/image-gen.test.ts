@@ -80,7 +80,7 @@ describe("resolveGenParams", () => {
 		});
 		it(`${model}: rejects invalid custom dimensions rather than silently downgrading`, () => {
 			for (const size of ["16:9", "1025x1024", "512x512", "3840x3840", "4096x1024", "3072x512", "0x1024", "banana"]) {
-				assert.throws(() => resolveGenParams(model, undefined, undefined, undefined, size, undefined, undefined, "sync"), /GPT Image 2\.5\/2\.6 size/);
+				assert.throws(() => resolveGenParams(model, undefined, undefined, undefined, size, undefined, undefined, "sync"), /OpenAI Images size/);
 			}
 		});
 	}

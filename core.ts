@@ -1,5 +1,5 @@
 export * from "./config.ts";
-import { expandLeadingTilde, getAgentDir, generationCapabilities, resolveGenParams, isGptImageOfficial, type EffectiveGenConfig, type GenerationAction, type GenerationReferenceMode, type GenerationReference, type GenerationOwner } from "./config.ts";
+import { expandLeadingTilde, getAgentDir, generationCapabilities, resolveGenParams, isOpenAiImagesModel, type EffectiveGenConfig, type GenerationAction, type GenerationReferenceMode, type GenerationReference, type GenerationOwner } from "./config.ts";
 import { mkdir, readFile, stat, writeFile, open, lstat, rename, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { extname, join, resolve } from "node:path";
@@ -568,7 +568,7 @@ function validateGenerationLimits(config: EffectiveGenConfig, opts: SyncGenerati
 	if (!Number.isInteger(count) || count < 1 || count > max) throw new Error(config.genModelId + " accepts n=1" + (max > 1 ? "–" + max : "") + ".");
 	if (config.genModelId === "wan2.7-image-pro" && (opts.referenceInputs?.length || opts.imageUrls?.length)
 		&& (config.genResolution ?? opts.resolution)?.toLowerCase() === "4k") throw new Error("wan2.7-image-pro editing supports at most 2K; no paid request was sent.");
-	const maxReferences = cap?.maxReferences ?? (isGptImageOfficial(config.genModelId!) ? 16 : 15);
+	const maxReferences = cap?.maxReferences ?? (isOpenAiImagesModel(config.genModelId!) ? 16 : 15);
 	if ((opts.referenceInputs?.length ?? opts.imageUrls?.length ?? 0) > maxReferences) throw new Error(config.genModelId + " accepts at most " + maxReferences + " reference images.");
 }
 
@@ -605,7 +605,7 @@ function generationOutputOptions(modelId: string, opts: SyncGenerationOptions): 
 	if (opts.background === "transparent" && opts.output_format === "jpeg") {
 		throw new Error("Transparent backgrounds require png or webp output.");
 	}
-	if (!isGptImageOfficial(modelId)) {
+	if (!isOpenAiImagesModel(modelId)) {
 		const unsupported = opts.background === "transparent" ? "transparent background"
 			: opts.output_format && opts.output_format !== "png" ? `output_format=${opts.output_format}` : undefined;
 		if (unsupported) throw new Error(`The configured backend for ${modelId} does not expose ${unsupported}. Use its default PNG/opaque output or a compatible backend.`);
@@ -640,7 +640,7 @@ export function generationRequestParams(config: EffectiveGenConfig, opts: SyncGe
 	const versions = generationCapabilities(config.genBackend ?? "async-task", config.genModelId!)?.versions;
 	const version = versions ? config.genVersion ?? opts.version ?? versions[0] : undefined;
 	if ((version && !versions?.includes(version)) || (opts.version && !versions)) throw new Error("Unsupported image model version; no paid request was sent.");
-	if (config.genBackend === "sync" && !params.size) params.size = isGptImageOfficial(config.genModelId!) || config.genModelId?.startsWith("gemini-") ? "auto" : "1024x1024";
+	if (config.genBackend === "sync" && !params.size) params.size = isOpenAiImagesModel(config.genModelId!) || config.genModelId?.startsWith("gemini-") ? "auto" : "1024x1024";
 	return { ...params, ...(version ? { version } : {}), sources: Object.fromEntries((["size", "resolution", "quality", ...(version ? ["version" as const] : [])] as const).map((field) => {
 		const configured = ({ size: config.genSize, resolution: config.genResolution, quality: config.genQuality, version: config.genVersion })[field];
 		return [field, configured !== undefined ? config.parameterSources?.[field] ?? "config" : opts[field] !== undefined ? "tool" : "provider"];
@@ -1022,7 +1022,7 @@ export async function generateWithSync(
 		for (const [key, value] of Object.entries(outputOptions)) form.append(key, String(value));
 		for (const [i, ref] of opts.imageUrls.entries()) {
 			const { bytes, mimeType } = dataUriToBytes(ref);
-			form.append(isGptImageOfficial(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
+			form.append(isOpenAiImagesModel(config.genModelId!) ? "image[]" : "image", new Blob([bytes], { type: mimeType }), `image${i}${extForMime(mimeType)}`);
 		}
 		const editUrl = new URL("images/edits", baseUrl);
 		try {
@@ -1042,8 +1042,8 @@ export async function generateWithSync(
 		model: config.genModelId,
 		prompt: opts.prompt,
 		n: opts.n ?? 1,
-		size: size ?? (isGptImageOfficial(config.genModelId!) ? "auto" : "1024x1024"),
-		...(isGptImageOfficial(config.genModelId!) ? {} : { response_format: "b64_json" }),
+		size: size ?? (isOpenAiImagesModel(config.genModelId!) ? "auto" : "1024x1024"),
+		...(isOpenAiImagesModel(config.genModelId!) ? {} : { response_format: "b64_json" }),
 		...outputOptions,
 	};
 	if (quality) payload.quality = quality;
