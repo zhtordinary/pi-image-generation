@@ -7,7 +7,8 @@ import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { localImageToDataUri, resolveGenerationReferences, generateWithAsyncTask, GenerationPendingError, resolveEffectiveConfig } from "../../core.ts";
+import { localImageToDataUri, resolveGenerationReferences, generateWithAsyncTask, GenerationPendingError, resolveEffectiveConfig, generationTaskStore, SETTLED_TASK_TTL_MS, type GenerationTask } from "../../core.ts";
+import { generationTaskId } from "../../tasks.ts";
 
 // Resolve Pi's existing peer dependency; Node loads TypeScript without a test loader.
 const runtime = createRequire(import.meta.url);
@@ -130,7 +131,7 @@ describe("generation-only tool routing", () => {
 		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
 		await start({}, h.ctx);
 		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
-			version: 1, revision: "independent-tasks-4", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true, chatCompletionsImage: true,
+			version: 1, revision: "independent-tasks-5", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true, chatCompletionsImage: true,
 		} }]);
 	});
 
@@ -540,6 +541,53 @@ describe("original task tool integration", () => {
 		const other = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "different-session" } };
 		await tool.execute("other-session", { task_id: task.id, action: "recover" }, undefined, undefined, other);
 		assert.equal(h.entries.length, before, "another session's task cannot move its billing into this session");
+	});
+
+	it("bounds background polling to 24 hours, prunes expired tasks on listing, and prioritizes unsettled tasks within 20 items", async (t) => {
+		const taskDir = join(agentDir, "image-generation-tasks");
+		await rm(taskDir, { recursive: true, force: true });
+		t.after(() => rm(taskDir, { recursive: true, force: true }));
+		const h = harness();
+		await h.hooks.get("session_start")({}, { ...h.ctx, sessionManager: { getEntries: () => [], getSessionId: () => "no-tasks-session" } });
+		assert.equal(existsSync(taskDir), false, "session_start must not create image-generation-tasks when unused");
+
+		const project = await realpath(root);
+		const now = Date.now();
+		const writeTask = async (id: string, state: GenerationTask["state"], at: number, billingStatus: "confirmed" | "pending" = "confirmed") => {
+			await mkdir(taskDir, { recursive: true });
+			const record: GenerationTask = {
+				version: 1, id, state, createdAt: at, updatedAt: at, provider: "fixture", model: "gpt-image-2",
+				baseUrl: "https://fixture.invalid/v1", outputDir: join(root, "output"), filename: "fixture", count: 1,
+				owner: { project, sessionId: "bounded-session" }, params: { adjustments: [] },
+				tasks: [{ id: "up-" + id.slice(0, 8), receiptId: "image-generation:" + id,
+					usage: { input: 0, output: 0, inputImage: 0, outputImage: 0, totalTokens: 0, usageAvailable: false },
+					billing: { status: billingStatus, source: "apimart-task", currency: "USD", taskId: "up-" + id.slice(0, 8), startedAt: at } }],
+				images: [],
+			};
+			await writeFile(join(taskDir, id + ".json"), JSON.stringify(record));
+			return record;
+		};
+
+		const stalePending = await writeTask(generationTaskId("stale-pending"), "pending", now - 25 * 60 * 60 * 1000, "pending");
+		const expiredSettled = await writeTask(generationTaskId("expired-settled"), "saved", now - SETTLED_TASK_TTL_MS - 60_000, "confirmed");
+		for (let i = 0; i < 22; i++) {
+			await writeTask(generationTaskId(`recent-saved-${i}`), "saved", now - (22 - i) * 1000, "confirmed");
+		}
+
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not poll tasks older than 24h"); });
+		await h.hooks.get("session_start")({}, { ...h.ctx, sessionManager: { getEntries: () => [], getSessionId: () => "bounded-session" } });
+		t.mock.timers.tick(5_000);
+		await Promise.resolve();
+		assert.equal(fetch.mock.callCount(), 0);
+
+		const tool = h.tools.find((item) => item.name === "generation_task");
+		const listed = await tool.execute("list", {}, undefined, undefined, { ...h.ctx, sessionManager: { getEntries: () => [], getSessionId: () => "bounded-session" } });
+		assert.equal(listed.details.tasks.length, 20);
+		assert.equal(listed.details.tasks[0].id, stalePending.id, "unsettled tasks must remain visible ahead of newer saved tasks");
+		assert.equal(listed.details.tasks.some((item: any) => item.id === expiredSettled.id), false);
+		assert.equal(existsSync(join(taskDir, expiredSettled.id + ".json")), false);
+		assert.equal(await generationTaskStore(resolveEffectiveConfig([], root)).read(stalePending.id) !== undefined, true);
 	});
 });
 

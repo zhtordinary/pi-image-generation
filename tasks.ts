@@ -67,6 +67,37 @@ function validateTask(value: unknown, id: string): GenerationTask {
 	return task;
 }
 
+export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const UNSETTLED_TASK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const STALE_LOCK_GRACE_MS = 60 * 1000;
+export const STALE_TEMP_TTL_MS = 60 * 60 * 1000;
+export const DEFAULT_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+export interface TaskPruneOptions {
+	now?: number;
+	settledTtlMs?: number;
+	unsettledTtlMs?: number;
+}
+
+const lastPrunedAt = new Map<string, number>();
+
+export function isGenerationTaskSettled(task: GenerationTask): boolean {
+	return (task.state === "saved" || task.state === "failed")
+		&& task.tasks.every((item) => item.billing.status !== "pending");
+}
+
+export function isGenerationTaskExpired(
+	task: GenerationTask,
+	now = Date.now(),
+	options?: Pick<TaskPruneOptions, "settledTtlMs" | "unsettledTtlMs">,
+): boolean {
+	const lastTouched = Math.max(task.updatedAt, task.createdAt);
+	const ttl = isGenerationTaskSettled(task)
+		? (options?.settledTtlMs ?? SETTLED_TASK_TTL_MS)
+		: (options?.unsettledTtlMs ?? UNSETTLED_TASK_TTL_MS);
+	return now - lastTouched >= ttl;
+}
+
 /** Device-local metadata only: credentials, prompts and reference bytes are never stored. */
 export class GenerationTaskStore {
 	readonly directory: string;
@@ -106,9 +137,86 @@ export class GenerationTaskStore {
 		catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
 		const result: GenerationTask[] = [];
 		for (const name of names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))) {
-			const task = await this.read(name.slice(0, -5));
+			let task: GenerationTask | undefined;
+			try { task = await this.read(name.slice(0, -5)); }
+			catch { continue; }
 			if (!task || Boolean(task.owner) !== Boolean(owner) || (task.owner && owner && resolve(task.owner.project) !== resolve(owner.project))) continue;
 			result.push(task);
+		}
+		return result;
+	}
+	async prune(options: TaskPruneOptions = {}): Promise<{ removedTasks: number; removedArtifacts: number }> {
+		let names: string[];
+		try { names = await readdir(this.directory); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { removedTasks: 0, removedArtifacts: 0 }; throw error; }
+		const now = options.now ?? Date.now();
+		let removedTasks = 0;
+		let removedArtifacts = 0;
+		for (const name of names) {
+			if (/^[a-f0-9]{64}\.json$/.test(name)) {
+				const id = name.slice(0, -5);
+				let candidate: GenerationTask | undefined;
+				try { candidate = await this.read(id); } catch { continue; }
+				if (!candidate || !isGenerationTaskExpired(candidate, now, options)) continue;
+				try {
+					const removed = await this.withLock(id, async () => {
+						const current = await this.read(id);
+						if (!current || !isGenerationTaskExpired(current, now, options)) return false;
+						const target = this.path(id);
+						const info = await lstat(target);
+						if (!info.isFile()) return false;
+						await unlink(target);
+						return true;
+					});
+					if (removed) removedTasks++;
+				} catch { /* Active or replaced lock/task stays untouched. */ }
+				continue;
+			}
+			if (/^[a-f0-9]{64}\.json\.(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp|lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(name)) {
+				const artifact = join(this.directory, name);
+				try {
+					const info = await lstat(artifact);
+					if (!info.isFile() || now - info.mtimeMs < STALE_TEMP_TTL_MS) continue;
+					await unlink(artifact);
+					removedArtifacts++;
+				} catch { /* Ignore vanished or inaccessible artifacts. */ }
+				continue;
+			}
+			if (/^[a-f0-9]{64}\.json\.lock$/.test(name)) {
+				const lock = join(this.directory, name);
+				try {
+					const before = await lstat(lock);
+					if (!before.isFile() || now - before.mtimeMs < STALE_LOCK_GRACE_MS) continue;
+					const file = await open(lock, constants.O_RDONLY | constants.O_NOFOLLOW);
+					let previous: { pid?: unknown };
+					try { previous = JSON.parse(await file.readFile("utf8")); }
+					finally { await file.close(); }
+					if (!Number.isInteger(previous?.pid) || (previous.pid as number) <= 0) continue;
+					let alive = true;
+					try { process.kill(previous.pid as number, 0); }
+					catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false; }
+					if (alive) continue;
+					const current = await lstat(lock);
+					if (!current.isFile() || current.ino !== before.ino || current.dev !== before.dev) continue;
+					await unlink(lock);
+					removedArtifacts++;
+				} catch { /* Keep active, invalid, or concurrently replaced locks. */ }
+			}
+		}
+		return { removedTasks, removedArtifacts };
+	}
+	async pruneIfDue(options: TaskPruneOptions & { intervalMs?: number } = {}): Promise<{ removedTasks: number; removedArtifacts: number } | undefined> {
+		const now = options.now ?? Date.now();
+		const intervalMs = options.intervalMs ?? DEFAULT_PRUNE_INTERVAL_MS;
+		const last = lastPrunedAt.get(this.directory);
+		if (last !== undefined && now >= last && now - last < intervalMs) return undefined;
+		const result = await this.prune({ ...options, now });
+		lastPrunedAt.delete(this.directory);
+		lastPrunedAt.set(this.directory, now);
+		while (lastPrunedAt.size > 64) {
+			const oldest = lastPrunedAt.keys().next().value;
+			if (oldest === undefined) break;
+			lastPrunedAt.delete(oldest);
 		}
 		return result;
 	}

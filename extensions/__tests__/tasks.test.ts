@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile, stat, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile, stat, symlink, utimes } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -9,7 +10,9 @@ import {
 	generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationUsageRecorder,
 	resolveEffectiveConfig, generationRequestParams, projectGenerationConfigPath, type EffectiveGenConfig, type GenerationTask,
 } from "../../core.ts";
-import { generationTaskId } from "../../tasks.ts";
+import {
+	generationTaskId, SETTLED_TASK_TTL_MS, UNSETTLED_TASK_TTL_MS, STALE_LOCK_GRACE_MS, STALE_TEMP_TTL_MS, DEFAULT_PRUNE_INTERVAL_MS,
+} from "../../tasks.ts";
 import { latestGenerationReceipts } from "../../billing.ts";
 const root = await mkdtemp(join(tmpdir(), "image-task-regression-"));
 after(() => rm(root, { recursive: true, force: true }));
@@ -226,6 +229,96 @@ describe("independent image task lifecycle", () => {
 		const result = await recoverGenerationTask(config, task.id, { owner });
 		assert.equal(result.tasks[0].receiptId, receipt.id); assert.equal(result.state, "saved");
 		assert.equal(result.tasks[0].billing.status, "confirmed"); assert.equal(result.tasks[0].billing.amount, 0.0085);
+	});
+	it("enforces bounded task retention, cleans dead locks and stale temps, and leaves symlinks and active locks untouched", async () => {
+		const missingDir = join(root, "never-created-tasks");
+		const missingStore = new GenerationTaskStore(missingDir);
+		assert.deepEqual(await missingStore.prune(), { removedTasks: 0, removedArtifacts: 0 });
+		assert.deepEqual(await missingStore.list(owner), []);
+		assert.equal(existsSync(missingDir), false);
+
+		const pruneDir = await mkdtemp(join(root, "prune-tasks-"));
+		const store = new GenerationTaskStore(pruneDir);
+		const now = 1_900_000_000_000;
+		const makeTask = (state: GenerationTask["state"], ageMs: number, billingStatus: "confirmed" | "pending" | "unavailable" = "confirmed"): GenerationTask => {
+			const id = generationTaskId();
+			const at = now - ageMs;
+			return {
+				version: 1, id, state, createdAt: at, updatedAt: at, provider: "apimart", model: "gpt-image-2",
+				baseUrl: "https://api.apimart.ai/v1", outputDir: join(root, "images"), filename: "fixture", count: 1, owner,
+				params: { adjustments: [] },
+				tasks: [{ id: "up-" + id.slice(0, 8), receiptId: "image-generation:" + id, usage: { input: 0, output: 0, inputImage: 0, outputImage: 0, totalTokens: 0, usageAvailable: false },
+					billing: { status: billingStatus, currency: "USD", taskId: "up-" + id.slice(0, 8), startedAt: at } }],
+				images: [],
+			};
+		};
+		const writeRawTask = async (task: GenerationTask) => {
+			await mkdir(pruneDir, { recursive: true });
+			await writeFile(join(pruneDir, task.id + ".json"), JSON.stringify(task));
+			return task;
+		};
+
+		const settledExpired = await writeRawTask(makeTask("saved", SETTLED_TASK_TTL_MS + 1_000, "confirmed"));
+		const failedExpired = await writeRawTask(makeTask("failed", SETTLED_TASK_TTL_MS + 1_000, "unavailable"));
+		const settledFresh = await writeRawTask(makeTask("saved", SETTLED_TASK_TTL_MS - 1_000, "confirmed"));
+		const pendingBillingSaved = await writeRawTask(makeTask("saved", SETTLED_TASK_TTL_MS + 1_000, "pending"));
+		const pendingFresh = await writeRawTask(makeTask("pending", SETTLED_TASK_TTL_MS + 1_000, "pending"));
+		const unknownFresh = await writeRawTask(makeTask("submission_unknown", SETTLED_TASK_TTL_MS + 1_000, "unavailable"));
+		const pendingExpired = await writeRawTask(makeTask("pending", UNSETTLED_TASK_TTL_MS + 1_000, "pending"));
+		const unknownExpired = await writeRawTask(makeTask("submission_unknown", UNSETTLED_TASK_TTL_MS + 1_000, "unavailable"));
+		const lockedExpired = await writeRawTask(makeTask("saved", SETTLED_TASK_TTL_MS + 1_000, "confirmed"));
+		await writeFile(join(pruneDir, lockedExpired.id + ".json.lock"), JSON.stringify({ pid: process.pid, token: "active-lock" }));
+
+		const deadChild = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+		assert.equal(deadChild.status, 0);
+		const deadLockPath = join(pruneDir, generationTaskId() + ".json.lock");
+		await writeFile(deadLockPath, JSON.stringify({ pid: Number(deadChild.stdout), token: "dead-lock" }));
+		await utimes(deadLockPath, new Date(now - STALE_LOCK_GRACE_MS - 1_000), new Date(now - STALE_LOCK_GRACE_MS - 1_000));
+
+		const staleTmpPath = join(pruneDir, `${generationTaskId()}.json.11111111-1111-4111-8111-111111111111.tmp`);
+		const freshTmpPath = join(pruneDir, `${generationTaskId()}.json.22222222-2222-4222-8222-222222222222.tmp`);
+		const staleClaimPath = join(pruneDir, `${generationTaskId()}.json.lock.33333333-3333-4333-8333-333333333333`);
+		await writeFile(staleTmpPath, "abandoned");
+		await writeFile(freshTmpPath, "active-write");
+		await writeFile(staleClaimPath, "abandoned-claim");
+		await utimes(staleTmpPath, new Date(now - STALE_TEMP_TTL_MS - 1_000), new Date(now - STALE_TEMP_TTL_MS - 1_000));
+		await utimes(staleClaimPath, new Date(now - STALE_TEMP_TTL_MS - 1_000), new Date(now - STALE_TEMP_TTL_MS - 1_000));
+		await utimes(freshTmpPath, new Date(now - 5_000), new Date(now - 5_000));
+
+		const symlinkTaskPath = join(pruneDir, generationTaskId() + ".json");
+		const outsideTarget = join(root, "outside-keep.json");
+		await writeFile(outsideTarget, "keep");
+		await symlink(outsideTarget, symlinkTaskPath);
+		const unrelatedPath = join(pruneDir, "notes.txt");
+		await writeFile(unrelatedPath, "keep");
+
+		const listedBefore = await store.list(owner);
+		assert.equal(listedBefore.length, 9, "list() must skip symlinks instead of failing the directory");
+
+		const pruned = await store.prune({ now });
+		assert.deepEqual(pruned, { removedTasks: 4, removedArtifacts: 3 });
+		assert.equal(existsSync(join(pruneDir, settledExpired.id + ".json")), false);
+		assert.equal(existsSync(join(pruneDir, failedExpired.id + ".json")), false);
+		assert.equal(existsSync(join(pruneDir, pendingExpired.id + ".json")), false);
+		assert.equal(existsSync(join(pruneDir, unknownExpired.id + ".json")), false);
+		assert.equal(existsSync(join(pruneDir, settledFresh.id + ".json")), true);
+		assert.equal(existsSync(join(pruneDir, pendingBillingSaved.id + ".json")), true);
+		assert.equal(existsSync(join(pruneDir, pendingFresh.id + ".json")), true);
+		assert.equal(existsSync(join(pruneDir, unknownFresh.id + ".json")), true);
+		assert.equal(existsSync(join(pruneDir, lockedExpired.id + ".json")), true);
+		assert.equal(existsSync(deadLockPath), false);
+		assert.equal(existsSync(staleTmpPath), false);
+		assert.equal(existsSync(staleClaimPath), false);
+		assert.equal(existsSync(freshTmpPath), true);
+		assert.equal(existsSync(symlinkTaskPath), true);
+		assert.equal(existsSync(unrelatedPath), true);
+
+		assert.deepEqual(await store.pruneIfDue({ now }), { removedTasks: 0, removedArtifacts: 0 });
+		const lateExpired = await writeRawTask(makeTask("saved", SETTLED_TASK_TTL_MS + 1_000, "confirmed"));
+		assert.equal(await store.pruneIfDue({ now: now + DEFAULT_PRUNE_INTERVAL_MS - 1 }), undefined);
+		assert.equal(existsSync(join(pruneDir, lateExpired.id + ".json")), true);
+		assert.deepEqual(await store.pruneIfDue({ now: now + 500, intervalMs: 500 }), { removedTasks: 1, removedArtifacts: 0 });
+		assert.equal(existsSync(join(pruneDir, lateExpired.id + ".json")), false);
 	});
 });
 

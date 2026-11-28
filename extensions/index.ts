@@ -18,7 +18,7 @@ import {
 	type GenerationAction,
 	type GenerationReferenceMode,
 	type GenerationReference,
-	GenerationPendingError, ReferenceDecisionRequired, referenceWarningText, generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationRequestParams, generationSessionConfig,
+	GenerationPendingError, ReferenceDecisionRequired, referenceWarningText, generationTaskStore, recoverGenerationTask, importGenerationReceipt, generationRequestParams, generationSessionConfig, isGenerationTaskSettled,
 	type GenerationTask, type GenerationOwner, type GenerationReferenceInput, type ReferenceWarning, type ReferenceDecisionRequest, type ReferenceDecision,
 } from "../core.ts";
 
@@ -26,7 +26,9 @@ import { latestGenerationReceipts } from "../billing.ts";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 
-const RUNTIME_REVISION = "independent-tasks-4";
+const RUNTIME_REVISION = "independent-tasks-5";
+const RECONCILE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_LISTED_TASKS = 20;
 
 interface SessionImageState {
 	scopeId: string;
@@ -83,11 +85,18 @@ export default function activate(pi: any) {
 		if (state.billingTimer || (state.billingPasses ?? 0) >= 20) return;
 		const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
 		const owner = await sessionOwner(ctx);
-		const jobs = (await generationTaskStore(config).list(owner)).filter((task) => task.owner?.sessionId === owner.sessionId
-			&& (["pending", "ready"].includes(task.state) || task.tasks.some((item) => item.billing.status === "pending"))).slice(-20);
+		const store = generationTaskStore(config);
+		await store.pruneIfDue().catch(() => undefined);
+		const now = Date.now();
+		const jobs = (await store.list(owner))
+			.filter((task) => task.owner?.sessionId === owner.sessionId
+				&& now - task.createdAt < RECONCILE_WINDOW_MS
+				&& (["pending", "ready"].includes(task.state) || task.tasks.some((item) => item.billing.status === "pending")))
+			.sort((a, b) => a.createdAt - b.createdAt)
+			.slice(-20);
 		const pending = latestGenerationReceipts(ctx.sessionManager.getEntries()).filter((receipt) => {
 			const b = receipt.billing!;
-			return b.status !== "confirmed" && Date.now() - b.startedAt < 24 * 60 * 60 * 1000
+			return b.status !== "confirmed" && now - b.startedAt < RECONCILE_WINDOW_MS
 				&& !jobs.some((task) => task.tasks.some((item) => item.id === b.taskId))
 				&& (b.source === "apimart-task" || (b.source === "laozhang-log" && b.requestId && process.env.PI_IMAGE_GEN_LAOZHANG_ACCESS_TOKEN));
 		}).slice(-20);
@@ -502,9 +511,18 @@ export default function activate(pi: any) {
 		execute: async (_callId: string, params: any, _signal: any, _update: any, ctx: ExtensionContext) => {
 			const config = resolveEffectiveConfig(ctx.sessionManager.getEntries(), ctx.cwd);
 			const owner = await sessionOwner(ctx);
+			const store = generationTaskStore(config);
 			try {
-				const tasks = await generationTaskStore(config).list(owner);
-				if (!params.task_id) return { content: [{ type: "text" as const, text: JSON.stringify(tasks.map(taskSummary)) }], details: { tasks: tasks.map(taskSummary) } };
+				if (!params.task_id) await store.prune().catch(() => undefined);
+				const tasks = await store.list(owner);
+				if (!params.task_id) {
+					const sorted = [...tasks].sort((a, b) => (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt));
+					const visible = [
+						...sorted.filter((task) => !isGenerationTaskSettled(task)),
+						...sorted.filter((task) => isGenerationTaskSettled(task)),
+					].slice(0, MAX_LISTED_TASKS);
+					return { content: [{ type: "text" as const, text: JSON.stringify(visible.map(taskSummary)) }], details: { tasks: visible.map(taskSummary) } };
+				}
 				let task = tasks.find((item) => item.id === params.task_id || item.tasks.some((request) => request.id === params.task_id));
 				if (!task) {
 					const receipt = latestGenerationReceipts(ctx.sessionManager.getEntries()).find((item) => item.billing?.taskId === params.task_id);

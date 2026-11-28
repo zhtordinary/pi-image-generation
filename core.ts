@@ -4,8 +4,8 @@ import { mkdir, readFile, stat, writeFile, open, lstat, rename, unlink } from "n
 import { constants } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
-import { GenerationTaskStore, generationTaskId, checkTaskOwner, type GenerationTask } from "./tasks.ts";
-export { GenerationTaskStore, type GenerationTask } from "./tasks.ts";
+import { GenerationTaskStore, generationTaskId, checkTaskOwner, isGenerationTaskSettled, isGenerationTaskExpired, SETTLED_TASK_TTL_MS, UNSETTLED_TASK_TTL_MS, type GenerationTask, type TaskPruneOptions } from "./tasks.ts";
+export { GenerationTaskStore, isGenerationTaskSettled, isGenerationTaskExpired, SETTLED_TASK_TTL_MS, UNSETTLED_TASK_TTL_MS, type GenerationTask, type TaskPruneOptions } from "./tasks.ts";
 import { createRequire } from "node:module";
 
 import { apimartTaskBilling, billingRequestId, generationBillingProvider, queryLaozhangCharge, type GenerationReceipt, type GenerationUsage, type ImageGenerationBilling } from "./billing.ts";
@@ -890,7 +890,10 @@ export async function generateWithAsyncTask(config: EffectiveGenConfig, opts: Sy
 		if (recovered.state !== "saved") throw new GenerationPendingError(recovered);
 		return recovered.images.slice(0, recovered.count).map((image) => image.file!);
 		});
-	} finally { if (opts.requestKey) activeGenerationRequests.delete(activeKey); }
+	} finally {
+		if (opts.requestKey) activeGenerationRequests.delete(activeKey);
+		await store.pruneIfDue().catch(() => undefined);
+	}
 }
 
 export interface SyncGenerationOptions {
