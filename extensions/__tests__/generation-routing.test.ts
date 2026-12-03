@@ -127,12 +127,11 @@ describe("generation-only tool routing", () => {
 		assert.equal(fetch.mock.callCount(), 1);
 	});
 
-	it("records loaded runtime capabilities outside model context before any image request", async () => {
-		const h = harness(); const start = h.hooks.get("session_start"); assert.equal(typeof start, "function");
-		await start({}, h.ctx);
-		assert.deepEqual(h.entries, [{ customType: "image-generation-runtime", data: {
-			version: 1, revision: "independent-tasks-5", inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true, chatCompletionsImage: true,
-		} }]);
+	it("starts an idle session without appending to its history or requesting images", async (t) => {
+		const h = harness(); const fetch = mockProvider(t);
+		await h.hooks.get("session_start")({}, h.ctx);
+		assert.deepEqual(h.entries, []);
+		assert.equal(fetch.mock.callCount(), 0);
 	});
 
 	it("cancels owned reconciliation timers on shutdown and session switches", async (t) => {
@@ -152,7 +151,7 @@ describe("generation-only tool routing", () => {
 			t.mock.timers.tick(60_000);
 			await Promise.resolve();
 			assert.equal(reads, before);
-			assert.equal(h.entries.length, 1);
+			assert.deepEqual(h.entries, []);
 		}
 	});
 

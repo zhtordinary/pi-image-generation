@@ -26,7 +26,7 @@ import { latestGenerationReceipts } from "../billing.ts";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 
-const RUNTIME_REVISION = "independent-tasks-5";
+const RUNTIME_REVISION = "independent-tasks-6";
 const RECONCILE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_LISTED_TASKS = 20;
 
@@ -145,9 +145,6 @@ export default function activate(pi: any) {
 			billingState = state;
 			await scheduleBilling(ctx);
 		}
-		pi.appendEntry("image-generation-runtime", {
-			version: 1, revision: RUNTIME_REVISION, inlineImageDelivery: true, declaredToolChoiceAuto: true, actualBilling: true, readableFilenames: true, stageErrors: true, usageLedgerIsolation: true, chatCompletionsImage: true,
-		});
 	});
 	function stopSession(_event: unknown, ctx: ExtensionContext) {
 		stopBilling();

@@ -120,4 +120,4 @@ The backend sends a normal `messages` request. Text-only generation uses a strin
 node --test extensions/__tests__/*.test.ts
 ```
 
-源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。每次 `session_start` 写入不参与模型上下文的 `image-generation-runtime` 记录，包含运行修订与能力；`/image-gen` 同时显示该运行修订。当前修订为 `independent-tasks-5`，包含本地异步任务保留期限与自动清理、24 小时后台轮询窗及有界任务列表。
+源码变更后须按共享 Package 流程快照。Reader 会缓存同项目的扩展工厂，既有进程中的新会话也可能复用已加载版本；仅在明确授权后重载目标会话，不以磁盘同步或新建会话代替激活证据。使用 `/image-gen` 查看已加载的运行修订（当前为 `independent-tasks-6`）。
