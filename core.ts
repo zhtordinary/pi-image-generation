@@ -1079,8 +1079,8 @@ function chatCompletionImageUrl(value: unknown): string | undefined {
 /**
  * CPA's Gemini image models use its OpenAI-compatible chat endpoint rather
  * than the OpenAI Images API. CPA returns generated images in
- * choices[].message.images[].image_url, so this backend deliberately keeps
- * the request body to the chat-compatible prompt/reference shape.
+ * choices[].message.images[].image_url; supported Gemini image controls are
+ * translated to the chat endpoint's image_config fields.
  */
 export async function generateWithChatCompletions(
 	config: EffectiveGenConfig,
@@ -1092,9 +1092,11 @@ export async function generateWithChatCompletions(
 	validateGenerationLimits({ ...config, genBackend: "chat-completions" }, opts);
 	const params = generationRequestParams({ ...config, genBackend: "chat-completions" }, opts);
 	void generationOutputOptions(config.genModelId!, opts, config.genProvider);
-	if (params.size || params.resolution || params.quality) {
-		throw new Error("CPA chat-completions image generation currently accepts prompt and reference images only; clear size, resolution, and quality before retrying.");
-	}
+	if (params.quality) throw new Error("CPA chat-completions image generation does not support quality; clear quality before retrying.");
+	const imageConfig = {
+		...(params.size && params.size !== "auto" ? { aspect_ratio: params.size } : {}),
+		...(params.resolution ? { image_size: params.resolution } : {}),
+	};
 	const prepared = await prepareGenerationReferences({ ...config, genBackend: "chat-completions" }, opts, signal);
 	opts = { ...opts, imageUrls: prepared.imageUrls, referenceInputs: undefined };
 	const apiKey = prov.apiKey || process.env.PI_IMAGE_GEN_API_KEY || "";
@@ -1109,7 +1111,11 @@ export async function generateWithChatCompletions(
 	const content = opts.imageUrls?.length
 		? [{ type: "text", text: opts.prompt }, ...opts.imageUrls.map((url) => ({ type: "image_url", image_url: { url } }))]
 		: opts.prompt;
-	const payload = { model: config.genModelId, messages: [{ role: "user", content }] };
+	const payload = {
+		model: config.genModelId,
+		messages: [{ role: "user", content }],
+		...(Object.keys(imageConfig).length ? { image_config: imageConfig } : {}),
+	};
 	opts.onParams?.(params);
 	try {
 		const res = await fetchGeneration(requestUrl, { method: "POST", headers, body: JSON.stringify(payload), signal }, "generation", config.proxyUrl);

@@ -32,8 +32,9 @@ test("latest and low-cost APIMart models have explicit parameter contracts", () 
   assert.equal(generationCapabilities("sync", "gemini-nano-banana-2.1")?.maxImages, 1);
   const chat = generationCapabilities("chat-completions", "gemini-3.1-flash-image");
   assert.ok(chat);
-  assert.equal(chat.ratios, undefined);
-  assert.equal(chat.resolutions, undefined);
+  assert.ok(chat.ratios?.includes("16:9"));
+  assert.deepEqual(chat.resolutions, ["0.5K", "1K", "2K", "4K"]);
+  assert.equal(chat.pixelSizes, undefined);
   assert.equal(chat.qualities, undefined);
 });
 

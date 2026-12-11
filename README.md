@@ -73,7 +73,7 @@ The quote resolver always prefers a valid upstream quote. It uses this fallback 
 - **Image Protocols**:
   - `async-task`: APIMart asynchronous task submission, status polling, and image downloading.
   - `sync`: OpenAI-compatible synchronous `/v1/images/generations` and multipart `/v1/images/edits`.
-  - `chat-completions`: CPA-compatible `/v1/chat/completions` image generation. CPA returns data-URI images in `choices[].message.images[]`; the backend supports `gemini-3.1-flash-image` prompt generation and reference editing.
+  - `chat-completions`: CPA-compatible `/v1/chat/completions` image generation. CPA returns data-URI images in `choices[].message.images[]`; Gemini image models can map supported ratio/resolution options to `image_config.aspect_ratio` and `image_config.image_size`, while prompt generation and reference editing remain supported.
 - **Reader Integration**:
   - Full seamless backward compatibility with Pi-Web Reader's `/api/image-gen` endpoint.
   - Honors `vision-proxy-config` and `image-generation-config` session entries.
@@ -125,7 +125,7 @@ Configure a Provider with `backend: "chat-completions"` when the gateway exposes
 }
 ```
 
-The backend sends a normal `messages` request. Text-only generation uses a string content value; editing uses a content array containing text and `image_url` data URIs. It reads the returned `message.images[].image_url.url`, saves the data URI or downloads an HTTP result, and records usage as unavailable when CPA does not provide auditable image-token usage. Size, resolution, quality, background, and output-format controls are not exposed for this backend; stale size, resolution, or quality values are normalized away before the request.
+The backend sends a normal `messages` request. Text-only generation uses a string content value; editing uses a content array containing text and `image_url` data URIs. Supported size and resolution selections are sent as `image_config.aspect_ratio` and `image_config.image_size`; quality, background, and output-format controls remain unsupported on this backend. It reads the returned `message.images[].image_url.url`, saves the data URI or downloads an HTTP result, and records usage as unavailable when CPA does not provide auditable image-token usage.
 
 ## GPT Image 2.5 / 2.6
 

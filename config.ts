@@ -324,9 +324,9 @@ export function generationCapabilities(backend: GenerationBackend, modelId: stri
 	if (!cap || !cap.backends.includes(capabilityBackend)) return undefined;
 	if (backend === "chat-completions") {
 		if (cap.protocol !== "chat-completions") return undefined;
-		// CPA's chat endpoint accepts only prompt/reference content. Keep model
-		// limits for validation, but never expose or resolve image controls.
-		return { ...cap, ratios: undefined, pixelSizes: undefined, resolutions: undefined, qualities: undefined };
+		// CPA's chat translator accepts image_config aspect ratios and resolutions;
+		// quality and other output controls remain unsupported on this route.
+		return { ...cap, pixelSizes: undefined, qualities: undefined };
 	}
 	if (capabilityBackend === "sync" && modelId.startsWith("gemini-")) return { ...cap, maxImages: 1 };
 	return ["openai-images", "apimart-images"].includes(cap.protocol ?? "") && capabilityBackend === "async-task"
