@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: npm install --no-package-lock --ignore-scripts
       - name: Verify package tag
-        run: test "v$(node -p \"require('./package.json').version\")" = "$GITHUB_REF_NAME"
+        run: node -e 'const expected = "v" + require("./package.json").version; if (process.env.GITHUB_REF_NAME !== expected) { console.error(`expected ${expected}, got ${process.env.GITHUB_REF_NAME}`); process.exit(1); }'
       - name: Test
         run: npm test
       - name: Publish with provenance
