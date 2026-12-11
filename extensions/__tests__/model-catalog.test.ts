@@ -266,8 +266,9 @@ test("dynamic config-driven catalog decouples models from plugin code", async ()
   assert.ok(panel["brand-new-custom-model"]);
   assert.deepEqual(panel["brand-new-custom-model"].resolutions, ["1K", "2K"]);
   const chatPanel = generationPanelCapabilities("cpa", customAgentDir, undefined, "chat-completions");
-  assert.deepEqual(chatPanel["gemini-3.1-flash-image"].resolutions, []);
-  assert.equal(chatPanel["gemini-3.1-flash-image"].ratios, undefined);
+  assert.deepEqual(chatPanel["gemini-3.1-flash-image"].resolutions, ["0.5K", "1K", "2K", "4K"]);
+  assert.ok(chatPanel["gemini-3.1-flash-image"].ratios?.includes("16:9"));
+  assert.equal(chatPanel["gemini-3.1-flash-image"].pixelSizes, undefined);
   assert.equal(chatPanel["gemini-3.1-flash-image"].qualities, undefined);
 
   // Parameters resolve according to the dynamic model's config
