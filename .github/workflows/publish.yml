@@ -20,9 +20,16 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
       - name: Install dependencies
-        run: npm install --no-package-lock --ignore-scripts --include=prod --include=peer --include=optional
+        run: npm install --no-save --no-package-lock --ignore-scripts --include=prod --include=peer --include=optional @earendil-works/pi-ai@1.9.1 @earendil-works/pi-coding-agent@1.9.1 typebox@1.4.9
+      - name: Prepare Pi test runtime
+        run: |
+          mkdir -p "$HOME/.pi/agent/npm"
+          ln -sfn "$GITHUB_WORKSPACE/node_modules" "$HOME/.pi/agent/npm/node_modules"
+          cat > "$HOME/.pi/agent/npm/package.json" <<'JSON'
+          {"dependencies":{"@earendil-works/pi-ai":"1.9.1","@earendil-works/pi-coding-agent":"1.9.1","sharp":"0.34.5","typebox":"1.4.9","undici":"8.11.0"}}
+          JSON
       - name: Verify installed dependencies
-        run: npm ls --depth=0 sharp undici typebox
+        run: npm ls --depth=0 @earendil-works/pi-ai @earendil-works/pi-coding-agent sharp undici typebox
       - name: Verify package tag
         run: node -e 'const expected = "v" + require("./package.json").version; if (process.env.GITHUB_REF_NAME !== expected) { console.error(`expected ${expected}, got ${process.env.GITHUB_REF_NAME}`); process.exit(1); }'
       - name: Test
