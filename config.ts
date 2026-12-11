@@ -6,6 +6,21 @@ export const IMAGE_GENERATION_CONFIG_API_VERSION = 1;
 
 export type GenerationBackend = "sync" | "async-task" | "chat-completions";
 export type GenerationProtocol = "openai-images" | "apimart-images" | "chat-completions";
+export type PublicPricingUnit = "image" | "call" | "million-tokens";
+
+export interface PublicPricingRow {
+	name: string;
+	amount: number;
+	unit?: PublicPricingUnit;
+}
+
+export interface PublicPricingFallback {
+	unit: PublicPricingUnit;
+	rows: readonly PublicPricingRow[];
+	source: string;
+	sourceUrl?: string;
+	effectiveAt?: string;
+}
 
 export function isGenerationBackend(value: unknown): value is GenerationBackend {
 	return value === "sync" || value === "async-task" || value === "chat-completions";
@@ -34,6 +49,8 @@ export interface GenConfigFile {
 	defaultModelId?: string;
 	defaultBackend?: GenerationBackend;
 	modelProtocols?: Record<string, GenerationProtocol>;
+	/** Manual public-price fallback keyed by `provider/model`; upstream quotes always win. */
+	publicPricing?: Record<string, PublicPricingFallback>;
 	providers?: Record<string, GenProviderConfig>;
 	models?: Record<string, GenModelCatalogConfig> | (GenModelCatalogConfig & { id: string })[];
 }
@@ -192,6 +209,32 @@ Object.assign(GEN_CAPABILITIES, {
 	"gpt-image-2-web": { backends: ["sync"], pixelSizes: ["1024x1024", "1536x1024", "1024x1536"], qualities: [], maxImages: 1, maxReferences: 15 },
 });
 GEN_CAPABILITIES["gemini-3.1-flash-lite-image"].backends = ["sync", "async-task"];
+
+function normalizePublicPricingFallback(value: unknown): PublicPricingFallback | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	const unit = raw.unit === "image" || raw.unit === "call" || raw.unit === "million-tokens" ? raw.unit : undefined;
+	const source = typeof raw.source === "string" ? raw.source.trim() : "";
+	if (!unit || !source || !Array.isArray(raw.rows) || raw.rows.length === 0) return undefined;
+	const rows = raw.rows.flatMap((row): PublicPricingRow[] => {
+		if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+		const item = row as Record<string, unknown>;
+		const name = typeof item.name === "string" ? item.name.trim() : "";
+		const amount = typeof item.amount === "number" && Number.isFinite(item.amount) && item.amount >= 0 ? item.amount : undefined;
+		const rowUnit = item.unit === "image" || item.unit === "call" || item.unit === "million-tokens" ? item.unit : undefined;
+		return name && amount !== undefined ? [{ name, amount, ...(rowUnit ? { unit: rowUnit } : {}) }] : [];
+	});
+	if (rows.length !== raw.rows.length) return undefined;
+	const sourceUrl = typeof raw.sourceUrl === "string" && raw.sourceUrl.trim() ? raw.sourceUrl.trim() : undefined;
+	const effectiveAt = typeof raw.effectiveAt === "string" && raw.effectiveAt.trim() ? raw.effectiveAt.trim() : undefined;
+	return { unit, rows, source, ...(sourceUrl ? { sourceUrl } : {}), ...(effectiveAt ? { effectiveAt } : {}) };
+}
+
+export function genPublicPricingFallback(config: Pick<GenConfigFile, "publicPricing"> | undefined, providerName: string, modelId: string): PublicPricingFallback | undefined {
+	const pricing = config?.publicPricing;
+	if (!pricing || !providerName || !modelId) return undefined;
+	return normalizePublicPricingFallback(pricing[`${providerName}/${modelId}`]) ?? normalizePublicPricingFallback(pricing[modelId]);
+}
 
 function normalizeCatalogEntry(entry: unknown, existing?: GenerationCapabilities): GenerationCapabilities | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;

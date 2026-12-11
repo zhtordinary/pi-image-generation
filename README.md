@@ -34,6 +34,36 @@ Reader 的 `lib/image-generation-package.ts` 每次加载已安装包的配置�
 
 `generate_image` 在提交前通过工具进度报告最终参数、来源及能力归一化；结果的 `details.effectiveParams` 和任务记录保存同一份解释。Reader 设置 API 返回 `parameterSources`，无需在前端重算优先级。原任务恢复使用提交时冻结的端点、模型和输出目录；当前配置更换端点时拒绝把凭据发给不同地址。
 
+## Public pricing fallback
+
+A model may declare a manual public-price fallback when the shared upstream catalog has not published it yet. The fallback is a top-level `publicPricing` map keyed by `provider/model` (a bare `model` key applies to every provider); it is display-only and never becomes a provider billing record:
+
+```json
+{
+  "providers": {
+    "CPA GPT Image": {
+      "baseUrl": "https://gateway.example/v1",
+      "models": ["gpt-image-2.6-sunburst"]
+    }
+  },
+  "publicPricing": {
+    "CPA GPT Image/gpt-image-2.6-sunburst": {
+      "unit": "million-tokens",
+      "rows": [
+        { "name": "text_input", "amount": 5 },
+        { "name": "image_input", "amount": 8 },
+        { "name": "image_output", "amount": 30 }
+      ],
+      "source": "OpenAI official pricing (manual fallback)",
+      "sourceUrl": "https://developers.openai.com/api/docs/pricing#image-generation",
+      "effectiveAt": "2026-11-04"
+    }
+  }
+}
+```
+
+The quote resolver always prefers a valid upstream quote. It uses this fallback only while the upstream quote is unavailable, labels the result as a manual fallback in the settings panel, and automatically returns to the upstream quote after the catalog recovers. This metadata is not actual provider settlement data and must not be used to rewrite historical billing. `publicPricing` never changes the callable model list; that list still comes from each provider's `models`.
+
 ## Features
 
 - **`generate_image` Agent Tool**: Text-to-image, photo redraws, style transfer, and reference-guided editing through the configured image model. Explicit image-producing Skill requests use this tool; prompt-only, analysis-only, and planning-only requests remain text-only.

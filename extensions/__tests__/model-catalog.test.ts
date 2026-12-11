@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeFile } from "node:fs/promises";
-import { GEN_CAPABILITIES, generationCapabilities, generationPanelCapabilities, loadDynamicModelCatalog, resolveGenParams } from "../../config.ts";
+import { GEN_CAPABILITIES, genPublicPricingFallback, generationCapabilities, generationPanelCapabilities, loadDynamicModelCatalog, resolveGenParams } from "../../config.ts";
 import { generateWithAsyncTask, generateWithSync, generationRequestParams } from "../../core.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pi-image-model-catalog-"));
@@ -51,6 +51,53 @@ test("config-declared image protocols reuse a future model's declared capability
   assert.equal(cap?.protocol, "openai-images");
   assert.deepEqual(cap?.pixelSizes, ["auto", "1024x1024"]);
   assert.deepEqual(cap?.qualities, ["auto", "high"]);
+});
+
+test("provider model public pricing fallback is validated and scoped to the model", () => {
+  const config = {
+    publicPricing: {
+      "Reader GPT Image/gpt-image-2.6-sunburst": {
+        unit: "million-tokens",
+        rows: [
+          { name: "text_input", amount: 5 },
+          { name: "image_input", amount: 8 },
+          { name: "image_output", amount: 30 },
+        ],
+        source: "OpenAI official pricing",
+        sourceUrl: "https://example.invalid/pricing",
+        effectiveAt: "2026-11-04",
+      },
+      "shared-model": {
+        unit: "image",
+        rows: [{ name: "default", amount: 0.04 }],
+        source: "Vendor page",
+      },
+      "Reader GPT Image/invalid-fallback": {
+        unit: "million-tokens",
+        rows: [{ name: "text_input", amount: -1 }],
+        source: "bad",
+      },
+    },
+  };
+  assert.deepEqual(genPublicPricingFallback(config, "Reader GPT Image", "gpt-image-2.6-sunburst"), {
+    unit: "million-tokens",
+    rows: [
+      { name: "text_input", amount: 5 },
+      { name: "image_input", amount: 8 },
+      { name: "image_output", amount: 30 },
+    ],
+    source: "OpenAI official pricing",
+    sourceUrl: "https://example.invalid/pricing",
+    effectiveAt: "2026-11-04",
+  });
+  assert.deepEqual(genPublicPricingFallback(config, "any-provider", "shared-model"), {
+    unit: "image",
+    rows: [{ name: "default", amount: 0.04 }],
+    source: "Vendor page",
+  });
+  assert.equal(genPublicPricingFallback(config, "Reader GPT Image", "invalid-fallback"), undefined);
+  assert.equal(genPublicPricingFallback(config, "Reader GPT Image", "missing"), undefined);
+  assert.equal(genPublicPricingFallback(config, "Other Provider", "gpt-image-2.6-sunburst"), undefined);
 });
 
 test("provider-scoped protocol declarations override the shared model capability", async () => {
