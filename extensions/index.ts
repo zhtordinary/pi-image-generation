@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 
 const RUNTIME_REVISION = "independent-tasks-6";
+const IMAGE_GEN_TOOL_NAMES = ["generate_image", "generation_task"] as const;
 const RECONCILE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_LISTED_TASKS = 20;
 
@@ -208,11 +209,62 @@ export default function activate(pi: any) {
 		};
 	});
 
+	// ── Tool: image_gen_enable ────────────────────────────────────────────────
+	pi.registerTool({
+		name: "image_gen_enable",
+		label: "Enable Image Generation",
+		description:
+			"Enable configured pi-image-generation tools (generate_image, generation_task) for creating, editing, redrawing, or recovering images. " +
+			"Call first when the user explicitly requests image generation/editing, invokes a drawing Skill with reference photos, or asks to check/recover a pending image task. " +
+			"Do not call for prompt-only, analysis-only, or planning-only requests; attaching an image alone is not permission to generate. " +
+			"Enabled tools appear on the next model request.",
+		promptSnippet: "Call image_gen_enable before generate_image/generation_task for explicit image generation, redraws, image-producing Skills, or task recovery.",
+		exposure: "model-only",
+		parameters: Type.Object({}),
+		async execute(_toolCallId: string, _params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, extCtx: ExtensionContext) {
+			if (typeof pi.getAllTools !== "function" || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") {
+				return {
+					isError: true,
+					content: [{ type: "text" as const, text: "Dynamic tool activation is unavailable in this host." }],
+					details: { unavailable: [...IMAGE_GEN_TOOL_NAMES] },
+				};
+			}
+			const registered = new Set(pi.getAllTools().map((tool: { name: string }) => tool.name));
+			const unavailable = IMAGE_GEN_TOOL_NAMES.filter((name) => !registered.has(name));
+			if (unavailable.length > 0) {
+				return {
+					isError: true,
+					content: [{ type: "text" as const, text: `Cannot enable unavailable tools: ${unavailable.join(", ")}.` }],
+					details: { unavailable },
+				};
+			}
+			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...IMAGE_GEN_TOOL_NAMES])]);
+			const active = new Set(pi.getActiveTools());
+			const missing = IMAGE_GEN_TOOL_NAMES.filter((name) => !active.has(name));
+			if (missing.length > 0) {
+				return {
+					isError: true,
+					content: [{ type: "text" as const, text: `Tools still inactive after activation: ${missing.join(", ")}.` }],
+					details: { missing },
+				};
+			}
+			const config = resolveEffectiveConfig(extCtx.sessionManager.getEntries(), extCtx.cwd);
+			const notes: string[] = [];
+			if (config.genEnabled !== "on") notes.push("Note: image generation is currently OFF for this session (ask the user to enable the Reader switch or /image-gen on).");
+			else if (!config.genProvider || !config.genModelId) notes.push("Note: no image-generation model is configured (ask the user to configure one in Reader settings or image-generation.json).");
+			return {
+				content: [{ type: "text" as const, text: [`Enabled: ${IMAGE_GEN_TOOL_NAMES.join(", ")}. They are available from your next call.`, ...notes].join("\n") }],
+				details: { enabled: [...IMAGE_GEN_TOOL_NAMES], genEnabled: config.genEnabled },
+			};
+		},
+	});
+
 	// ── Tool: generate_image ──────────────────────────────────────────────────
 	let generationParameters: { properties: Record<string, unknown> };
 	pi.registerTool({
 		name: "generate_image",
 		label: "generate_image",
+		defaultActive: false,
 		description:
 			"Generate or edit an image via the configured image-generation model and save image files to the configured output directory. " +
 			"Use this tool to execute explicit image requests, including an image-producing Skill supplied with reference photos. " +
@@ -500,6 +552,7 @@ export default function activate(pi: any) {
 
 	pi.registerTool({
 		name: "generation_task", label: "generation_task",
+		defaultActive: false,
 		description: "List this project's image tasks, query an original task, or recover its saved images without a paid generation request. Omit task_id to list. action=status performs at most one provider status query; action=recover also saves completed images. A pending task is not a failed generation. Never use generate_image to retry a pending task.",
 		parameters: Type.Object({
 			task_id: Type.Optional(Type.String({ description: "Local task ID or an upstream task ID recorded in the current project/session." })),

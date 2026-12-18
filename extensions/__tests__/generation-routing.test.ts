@@ -66,17 +66,21 @@ function harness() {
 	const tools: any[] = [];
 	const commands: string[] = [];
 	const entries: any[] = [];
+	let activeTools = ["read", "edit", "image_gen_enable"];
 	activate({
 		appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
 		on: (name: string, handler: any) => hooks.set(name, handler),
 		registerTool: (tool: any) => tools.push(tool),
 		registerCommand: (name: string) => commands.push(name),
+		getAllTools: () => tools,
+		getActiveTools: () => activeTools,
+		setActiveTools: (next: string[]) => { activeTools = [...next]; },
 	});
 	const ctx = {
 		cwd: root, signal: new AbortController().signal,
 		sessionManager: { getEntries: () => [] },
 	};
-	return { hooks, tools, commands, entries, ctx, tool: tools[0] };
+	return { hooks, tools, commands, entries, ctx, tool: tools.find((item) => item.name === "generate_image"), getActiveTools: () => activeTools };
 }
 
 function mockProvider(t: any) {
@@ -95,12 +99,21 @@ function assertSuccess(result: any) {
 }
 
 describe("generation-only tool routing", () => {
-	it("exposes photo redraw and image-producing Skill execution with honest completion rules", () => {
+	it("exposes photo redraw and image-producing Skill execution with honest completion rules", async () => {
 		const h = harness();
 		const text = [h.tool.description, h.tool.promptSnippet, ...h.tool.promptGuidelines].join(" ");
 		for (const pattern of [/style transfer/i, /redraw/i, /image-producing Skill/i,
 			/reading.*preparation/i, /prompt-only/i, /successful.*saved/i]) assert.match(text, pattern);
-		assert.deepEqual(h.tools.map((tool) => tool.name), ["generate_image", "generation_task"]);
+		assert.deepEqual(h.tools.map((tool) => tool.name), ["image_gen_enable", "generate_image", "generation_task"]);
+		const enable = h.tools.find((tool) => tool.name === "image_gen_enable");
+		const taskTool = h.tools.find((tool) => tool.name === "generation_task");
+		assert.equal(enable.exposure, "model-only");
+		assert.notEqual(enable.defaultActive, false);
+		assert.equal(h.tool.defaultActive, false);
+		assert.equal(taskTool.defaultActive, false);
+		const activated = await enable.execute("enable-call", {}, undefined, undefined, h.ctx);
+		assert.equal(activated.isError, undefined);
+		assert.deepEqual(h.getActiveTools(), ["read", "edit", "image_gen_enable", "generate_image", "generation_task"]);
 		assert.equal(h.tool.parameters.properties.version, undefined);
 		assert.deepEqual(h.commands, ["imagine", "image-gen"]);
 	});
