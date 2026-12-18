@@ -1,6 +1,6 @@
 {
   "name": "pi-image-generation",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Standalone image generation extension for Pi and Pi-Web Reader.",
   "homepage": "https://github.com/zhtordinary/pi-image-generation#readme",
   "repository": {

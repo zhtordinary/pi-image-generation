@@ -66,8 +66,9 @@ The quote resolver always prefers a valid upstream quote. It uses this fallback 
 
 ## Features
 
-- **`generate_image` Agent Tool**: Text-to-image, photo redraws, style transfer, and reference-guided editing through the configured image model. Explicit image-producing Skill requests use this tool; prompt-only, analysis-only, and planning-only requests remain text-only.
-- **`generation_task` Agent Tool**: Inspect and recover an original asynchronous task without another paid generation request.
+- **`image_gen_enable` Agent Tool**: Lightweight `model-only` activator that enables `generate_image` and `generation_task` on demand, keeping heavy generation schemas and guidelines out of non-image turns.
+- **`generate_image` Agent Tool**: Text-to-image, photo redraws, style transfer, and reference-guided editing through the configured image model (`defaultActive: false`, activated on demand by `image_gen_enable`). Explicit image-producing Skill requests use this tool; prompt-only, analysis-only, and planning-only requests remain text-only.
+- **`generation_task` Agent Tool**: Inspect and recover an original asynchronous task without another paid generation request (`defaultActive: false`, activated on demand by `image_gen_enable`).
 - **`/imagine <prompt>` Command**: CLI command to quickly generate images to the output directory.
 - **`/image-gen on|off` Command**: Session switch for image generation.
 - **Image Protocols**:
