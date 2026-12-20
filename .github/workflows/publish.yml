@@ -35,4 +35,4 @@ jobs:
       - name: Test
         run: npm test
       - name: Publish with provenance
-        run: npm publish --access public
+        run: npm publish --provenance --access public
