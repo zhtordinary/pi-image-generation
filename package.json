@@ -1,6 +1,6 @@
 {
   "name": "pi-image-generation",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Standalone image generation extension for Pi and Pi-Web Reader.",
   "homepage": "https://github.com/zhtordinary/pi-image-generation#readme",
   "repository": {
@@ -12,7 +12,7 @@
   },
   "keywords": ["pi-package", "image-generation"],
   "license": "MIT",
-  "files": ["README.md", "LICENSE", "billing.ts", "config.ts", "core.ts", "tasks.ts", "extensions"],
+  "files": ["README.md", "CHANGELOG.md", "LICENSE", "billing.ts", "config.ts", "core.ts", "tasks.ts", "extensions"],
   "type": "module",
   "exports": {
     "./core": "./core.ts",
